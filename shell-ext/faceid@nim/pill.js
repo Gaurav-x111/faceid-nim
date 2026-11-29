@@ -142,7 +142,7 @@ const STATUS_GAP = 72;        // (legacy: centre-HUD status offset, unused now)
 const SUCCESS_CARD_W = 268;
 const FAILURE_CARD_W = 244;
 
-const SCAN_TEXT = 'Looking for your face';
+const SCAN_TEXT = 'Scanning face…';
 const LOCKON_TEXT = 'Face ID · Locking on';
 const VERIFIED_TEXT = 'Face ID · Verified';
 
@@ -299,6 +299,13 @@ class FaceIdPill extends St.Widget {
     }
 
     // ---- public API ---------------------------------------------------
+
+    // In-place handoff text for face -> fingerprint. Unlike startScanning()
+    // this never calls reset(): the glyph keeps scanning and the status
+    // line simply changes, so the lock screen shows no modal or flash.
+    setStageText(text) {
+        this._setLabel(text || '');
+    }
 
     startScanning(reason = null) {
         // Audit 2026-10-06 (stale-card carryover): a new scan must never

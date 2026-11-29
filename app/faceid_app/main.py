@@ -253,6 +253,8 @@ CLI_COMMANDS = [
     ("Hardware tune suggestion", "faceid-nim tune"),
     ("IR emitter probe", "faceid-nim ir-emitter --probe"),
     ("Camera list (RGB/IR)", "faceid-nim devices"),
+    ("Fingerprint state", "busctl --system call org.faceidnim.Daemon1 "
+     "/org/faceidnim/Fingerprint1 org.faceidnim.Fingerprint1 GetState"),
     ("Recent audit events", "sudo faceid-nim audit 20"),
     ("Lock/unlock timeline", "faceid-nim timeline 20"),
     ("Watch daemon + worker logs", "journalctl -fu faceid-nimd -u faceid-vision"),
@@ -303,6 +305,7 @@ PAGES = [
     ("cameras", "Cameras", "camera-web-symbolic"),
     ("security", "Security", "dialog-password-symbolic"),
     ("settings", "Settings", "preferences-system-symbolic"),
+    ("fingerprint", "Fingerprint", "fingerprint-symbolic"),
     ("diagnostics", "Diagnostics", "utilities-system-monitor-symbolic"),
 ]
 
@@ -384,6 +387,7 @@ class Window(Adw.ApplicationWindow):
         self.stack.add_named(self._cameras_page(), "cameras")
         self.stack.add_named(self._security_page(), "security")
         self.stack.add_named(self._settings_page(), "settings")
+        self.stack.add_named(self._fingerprint_page(), "fingerprint")
         self.stack.add_named(self._diagnostics_page(), "diagnostics")
         self.stack.set_hexpand(True)
         self.stack.set_vexpand(True)
@@ -510,6 +514,18 @@ class Window(Adw.ApplicationWindow):
         go_id.connect("clicked", lambda _b: self._go("identities"))
         self.overview_id_row.add_suffix(go_id)
         self.overview_summary.add(self.overview_id_row)
+        self.ov_fp_row = Adw.SwitchRow(
+            title="Enable fingerprint unlock",
+            subtitle="Fingerprint on or off — use both, either one, or none "
+                     "as you need")
+        self.ov_fp_row.connect("notify::active", self._on_overview_fp)
+        self.overview_summary.add(self.ov_fp_row)
+        self.overview_fp_row = Adw.ActionRow(
+            title="Fingerprint", subtitle="Checking the reader…")
+        go_fp = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
+        go_fp.connect("clicked", lambda _b: self._go("fingerprint"))
+        self.overview_fp_row.add_suffix(go_fp)
+        self.overview_summary.add(self.overview_fp_row)
         self.overview_cam_row = Adw.ActionRow(title="Cameras")
         go_cam = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
         go_cam.connect("clicked", lambda _b: self._go("cameras"))
@@ -533,7 +549,21 @@ class Window(Adw.ApplicationWindow):
                         "identities.")
         page.add(self.id_group)
 
-        actions = Adw.PreferencesGroup(title="Try it out")
+        enrolled = Adw.PreferencesGroup(
+            title="Enrolled",
+            description="Face templates and fingerprint prints are stored "
+                        "separately. Either, both, or neither can be used.")
+        self.id_face_count_row = Adw.ActionRow(
+            title="Face enrolled", subtitle="Checking…")
+        enrolled.add(self.id_face_count_row)
+        self.id_fp_count_row = Adw.ActionRow(
+            title="Fingerprint enrolled", subtitle="Checking…")
+        enrolled.add(self.id_fp_count_row)
+        page.add(enrolled)
+
+        actions = Adw.PreferencesGroup(
+            title="Try it out",
+            description="Enroll and test without changing how you sign in.")
         row = Adw.ActionRow(title="Add a new identity",
                             subtitle="Nine poses, about 20 seconds")
         btn = Gtk.Button(label="Enroll", valign=Gtk.Align.CENTER)
@@ -541,6 +571,31 @@ class Window(Adw.ApplicationWindow):
         btn.connect("clicked", self.on_enroll)
         row.add_suffix(btn)
         actions.add(row)
+
+        fp_add = Adw.ActionRow(
+            title="Add a new fingerprint identity",
+            subtitle="Enroll a finger on the reader")
+        fp_btn = Gtk.Button(label="ADDD", valign=Gtk.Align.CENTER)
+        fp_btn.add_css_class("suggested-action")
+        fp_btn.connect("clicked", self.on_add_fingerprint_identity)
+        fp_add.add_suffix(fp_btn)
+        actions.add(fp_add)
+
+        fp_verify = Adw.ActionRow(
+            title="Test fingerprint identity",
+            subtitle="One-shot match against an enrolled print")
+        fp_verify_btn = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
+        fp_verify_btn.connect("clicked", self.on_test_fingerprint_identity)
+        fp_verify.add_suffix(fp_verify_btn)
+        actions.add(fp_verify)
+
+        fp_sensor = Adw.ActionRow(
+            title="Test fingerprint sensor",
+            subtitle="Check the reader is present and reachable")
+        fp_sensor_btn = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
+        fp_sensor_btn.connect("clicked", self.on_test_fingerprint_sensor)
+        fp_sensor.add_suffix(fp_sensor_btn)
+        actions.add(fp_sensor)
 
         test = Adw.ActionRow(
             title="Test a scan",
@@ -775,11 +830,116 @@ class Window(Adw.ApplicationWindow):
         cam.add(att)
         page.add(cam)
         page.add(advanced)
+
+        fp = Adw.PreferencesGroup(
+            title="Fingerprint",
+            description="Optional fallback when the face is not recognised. "
+                        "Requires fprintd and a fingerprint enrolled with it.")
+        self.sw_fingerprint = Adw.SwitchRow(
+            title="Use fingerprint after a face miss",
+            subtitle="One extra chance on the reader; the password still works")
+        self.sw_fingerprint.connect("notify::active", self.on_setting_changed)
+        fp.add(self.sw_fingerprint)
+        self.sp_fp_window = Adw.SpinRow.new_with_range(1000, 10000, 500)
+        self.sp_fp_window.set_title("Fingerprint window (ms)")
+        self.sp_fp_window.set_subtitle(
+            "Upper bound only: never extends the PAM deadline")
+        self.sp_fp_window.connect("notify::value", self.on_setting_changed)
+        fp.add(self.sp_fp_window)
+        self.fp_reader_row = Adw.ActionRow(
+            title="Fingerprint reader",
+            subtitle="No fingerprint reader detected")
+        fp.add(self.fp_reader_row)
+        page.add(fp)
+
+        # Enrollment / storage UI: list enrolled fingers, delete a single
+        # print, and launch the guided tap-by-tap enroll dialog. Kept as a
+        # separate group so the policy controls above (the daemon-owned
+        # switch and window) stay independent of fprintd device state.
+        # A guarded import means a broken optional module degrades to a
+        # single explanatory row instead of taking down the whole page.
+        try:
+            from faceid_app.fingerprint_ui import FingerprintSettingsGroup
+            page.add(FingerprintSettingsGroup(self))
+        except Exception as e:
+            logging.getLogger("faceid_app").warning(
+                "fingerprint UI unavailable: %s", e)
+            fallback = Adw.PreferencesGroup(
+                title="Fingerprint enrollment",
+                description="The enrollment UI could not be loaded.")
+            fallback.add(Adw.ActionRow(
+                title="Fingerprint enrollment unavailable",
+                subtitle="Check the app log; face unlock still works."))
+            page.add(fallback)
+
         # Appearance & Animation lives under Settings (not a top-level
         # page). The groups below own cb_opening/cb_scan_face/etc exactly
         # once, so selection and persistence stay wired.
         for grp in self._appearance_groups():
             page.add(grp)
+        return page
+
+    def _fingerprint_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+        control = Adw.PreferencesGroup(
+            title="Fingerprint unlock",
+            description="Fingerprint is optional. Use both face and "
+                        "fingerprint, either one alone, or neither — "
+                        "whatever you need. Your password always works.")
+        self.fp_page_switch = Adw.SwitchRow(
+            title="Enable fingerprint unlock",
+            subtitle="Off by default; enrollment alone never enables it")
+        self.fp_page_switch.connect("notify::active", self._on_overview_fp)
+        control.add(self.fp_page_switch)
+        self.fp_page_reader_row = Adw.ActionRow(
+            title="Fingerprint reader", subtitle="Checking…")
+        control.add(self.fp_page_reader_row)
+        self.fp_page_enrolled_row = Adw.ActionRow(
+            title="Fingerprint enrolled", subtitle="Checking…")
+        control.add(self.fp_page_enrolled_row)
+        self.fp_page_window_row = Adw.ActionRow(
+            title="Fingerprint window", subtitle="Set in Settings")
+        control.add(self.fp_page_window_row)
+        page.add(control)
+
+        actions = Adw.PreferencesGroup(
+            title="Try fingerprint",
+            description="These only test or enroll; they never unlock.")
+        add_row = Adw.ActionRow(
+            title="Add a new fingerprint identity",
+            subtitle="Enroll a finger with the reader")
+        add_btn = Gtk.Button(label="ADDD", valign=Gtk.Align.CENTER)
+        add_btn.add_css_class("suggested-action")
+        add_btn.connect("clicked", self.on_add_fingerprint_identity)
+        add_row.add_suffix(add_btn)
+        actions.add(add_row)
+        verify_row = Adw.ActionRow(
+            title="Test fingerprint identity",
+            subtitle="One-shot match against an enrolled print")
+        verify_btn = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
+        verify_btn.connect("clicked", self.on_test_fingerprint_identity)
+        verify_row.add_suffix(verify_btn)
+        actions.add(verify_row)
+        sensor_row = Adw.ActionRow(
+            title="Test fingerprint sensor",
+            subtitle="Check the reader is present and reachable")
+        sensor_btn = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
+        sensor_btn.connect("clicked", self.on_test_fingerprint_sensor)
+        sensor_row.add_suffix(sensor_btn)
+        actions.add(sensor_row)
+        page.add(actions)
+
+        try:
+            from faceid_app.fingerprint_ui import FingerprintSettingsGroup
+            page.add(FingerprintSettingsGroup(self))
+        except Exception as e:
+            logging.getLogger("faceid_app").warning(
+                "fingerprint section unavailable: %s", e)
+            fallback = Adw.PreferencesGroup(title="Fingerprint identities")
+            fallback.add(Adw.ActionRow(
+                title="Fingerprint management unavailable",
+                subtitle="Check the app log; face unlock still works."))
+            page.add(fallback)
         return page
 
     def _cameras_page(self) -> Gtk.Widget:
@@ -837,6 +997,29 @@ class Window(Adw.ApplicationWindow):
                      "readable by root alone. No photographs are kept."))
         page.add(grp)
 
+        fp = Adw.PreferencesGroup(title="Fingerprint fallback")
+        self.sec_fp_mode_row = Adw.ActionRow(
+            title="Fingerprint unlock", subtitle="Checking…")
+        fp.add(self.sec_fp_mode_row)
+        self.sec_fp_reader_row = Adw.ActionRow(
+            title="Fingerprint reader", subtitle="Checking…")
+        fp.add(self.sec_fp_reader_row)
+        fp.add(Adw.ActionRow(
+            title="Prints stay with fprintd",
+            subtitle="This app stores face templates only. Fingerprint "
+                     "prints are enrolled in and deleted from fprintd, "
+                     "never copied into our encrypted store."))
+        fp.add(Adw.ActionRow(
+            title="A print is a fallback, not a second factor",
+            subtitle="With fingerprint enabled, a recognised face unlocks "
+                     "directly and a missed face gets one reader attempt. "
+                     "Disabling either method leaves the other available."))
+        fp.add(Adw.ActionRow(
+            title="Your password always works",
+            subtitle="Face and fingerprint are conveniences. Neither "
+                     "replaces your password or weakens it."))
+        page.add(fp)
+
         danger = Adw.PreferencesGroup(title="Data")
         drow = Adw.ActionRow(
             title="Remove all face data",
@@ -854,6 +1037,23 @@ class Window(Adw.ApplicationWindow):
         page = Adw.PreferencesPage()
         self.diag_group = Adw.PreferencesGroup(title="Service state")
         page.add(self.diag_group)
+        self.diag_fp_group = Adw.PreferencesGroup(title="Fingerprint")
+        self.diag_fp_enabled_row = Adw.ActionRow(
+            title="Fingerprint unlock", subtitle="Checking…")
+        self.diag_fp_group.add(self.diag_fp_enabled_row)
+        self.diag_fp_reader_row = Adw.ActionRow(
+            title="Reader", subtitle="Checking…")
+        self.diag_fp_group.add(self.diag_fp_reader_row)
+        self.diag_fp_enrolled_row = Adw.ActionRow(
+            title="Enrolled prints", subtitle="Checking…")
+        self.diag_fp_group.add(self.diag_fp_enrolled_row)
+        self.diag_fp_window_row = Adw.ActionRow(
+            title="Window (ms)", subtitle="Checking…")
+        self.diag_fp_group.add(self.diag_fp_window_row)
+        self.diag_fp_allowed_row = Adw.ActionRow(
+            title="Allowed fingers", subtitle="Checking…")
+        self.diag_fp_group.add(self.diag_fp_allowed_row)
+        page.add(self.diag_fp_group)
         g = Adw.PreferencesGroup()
         row = Adw.ActionRow(title="Re-run checks")
         b = Gtk.Button(label="Refresh", valign=Gtk.Align.CENTER)
@@ -996,7 +1196,22 @@ class Window(Adw.ApplicationWindow):
             self._id_rows.append(r)
 
         self._settings_cache = s
+        fpdiag = diag.get("fingerprint")
+        fpdiag = fpdiag if isinstance(fpdiag, dict) else {}
+        fp_backend = self._fingerprint_backend()
+        try:
+            fp_enrolled = (fp_backend.list_enrolled_fingers()
+                           if fp_backend is not None else [])
+        except Exception:
+            fp_enrolled = []
+        if not isinstance(fp_enrolled, list):
+            fp_enrolled = []
+        fp_enabled = bool(s.get("fingerprint", False))
+        fp_reader = bool(fpdiag.get("reader")) or bool(
+            fp_backend is not None and fp_backend.has_device)
         self._suspend_changes = True
+        self.ov_fp_row.set_active(fp_enabled)
+        self.fp_page_switch.set_active(fp_enabled)
         self.sw_enabled.set_active(bool(s.get("enabled")))
         strict = str(s.get("strictness", "light"))
         if strict in STRICTNESS_NOTES:
@@ -1005,6 +1220,9 @@ class Window(Adw.ApplicationWindow):
         self._update_strict_note(strict)
         self.sp_timeout.set_value(_safe_timeout(s.get("scan_timeout_ms", 4000)))
         self.sw_attention.set_active(bool(s.get("require_attention", True)))
+        self.sw_fingerprint.set_active(bool(s.get("fingerprint", False)))
+        self.sp_fp_window.set_value(
+            float(s.get("fingerprint_after_face_ms", 5000)))
         self.sw_timeline.set_active(bool(s.get("timeline_enabled", False)))
         self.sw_speak.set_active(bool(self._prefs.get("speak_greeting", False)))
         self.sw_animations.set_active(
@@ -1045,6 +1263,10 @@ class Window(Adw.ApplicationWindow):
 
         worker_up = bool(diag.get("worker_reachable"))
         models_ready = diag.get("models_ready")
+        self.fp_reader_row.set_subtitle(
+            "Reader detected" if fp_reader else "No fingerprint reader detected")
+        self._update_fingerprint_rows(
+            ids, fp_enabled, fp_reader, fp_enrolled, fpdiag)
         live = self._liveness_health(diag)
         # Cache for the heavy-strictness gate in on_setting_changed.
         liveness = diag.get("liveness")
@@ -1096,6 +1318,49 @@ class Window(Adw.ApplicationWindow):
         self._update_overview(ids, diag, errors)
         self._refresh_openings()
         return GLib.SOURCE_REMOVE
+
+    def _update_fingerprint_rows(self, ids, enabled, reader, enrolled,
+                                 diag) -> None:
+        """Mirror live fingerprint state on every page that mentions it.
+
+        Reader presence and enrolled prints come from the daemon, never
+        from a guess: fprintd may be absent, and an enrolled face says
+        nothing at all about fingerprints.
+        """
+        prints = len(enrolled)
+        state = "On" if enabled else "Off"
+        reader_text = "reader detected" if reader else "no reader"
+        reader_label = ("Reader detected" if reader
+                        else "No fingerprint reader detected")
+        window = diag.get("window_ms")
+        window_text = f"{window if window is not None else 5000} ms"
+        allowed = diag.get("fingers") or []
+        try:
+            self.overview_fp_row.set_subtitle(
+                f"{state} · {reader_text} · {prints} print(s) enrolled")
+            self.id_face_count_row.set_subtitle(
+                f"{len(ids)} face(s) enrolled" if ids else "No faces enrolled")
+            self.id_fp_count_row.set_subtitle(
+                f"{prints} fingerprint(s) enrolled" if prints else
+                "None enrolled — add one in Try it out or Fingerprint")
+            self.fp_page_reader_row.set_subtitle(reader_label)
+            self.fp_page_enrolled_row.set_subtitle(
+                f"{prints} fingerprint(s) enrolled")
+            self.fp_page_window_row.set_subtitle(
+                f"{window_text} (change in Settings)")
+            self.sec_fp_mode_row.set_subtitle(
+                "Enabled — used after a face miss" if enabled else
+                "Disabled — face and password only")
+            self.sec_fp_reader_row.set_subtitle(reader_label)
+            self.diag_fp_enabled_row.set_subtitle(state)
+            self.diag_fp_reader_row.set_subtitle(reader_text)
+            self.diag_fp_enrolled_row.set_subtitle(
+                ", ".join(enrolled) if enrolled else "none")
+            self.diag_fp_window_row.set_subtitle(window_text)
+            self.diag_fp_allowed_row.set_subtitle(
+                ", ".join(allowed) if allowed else "any enrolled finger")
+        except Exception:
+            pass
 
     def _update_overview(self, ids: list, diag: dict,
                          errors: list[str]) -> None:
@@ -2077,6 +2342,8 @@ class Window(Adw.ApplicationWindow):
         s["strictness"] = strict
         s["scan_timeout_ms"] = int(self.sp_timeout.get_value())
         s["require_attention"] = self.sw_attention.get_active()
+        s["fingerprint"] = self.sw_fingerprint.get_active()
+        s["fingerprint_after_face_ms"] = int(self.sp_fp_window.get_value())
         s["timeline_enabled"] = self.sw_timeline.get_active()
         self._update_strict_note(strict)
 
@@ -2312,6 +2579,107 @@ class Window(Adw.ApplicationWindow):
             self._set_status("ok",
                              f"{len(ids)} face{'s' if len(ids) != 1 else ''} "
                              "enrolled — ready")
+
+    def _on_overview_fp(self, row, _pspec) -> None:
+        """Mirror the enable switch across Overview, Fingerprint, Settings.
+
+        The Settings switch owns the save path; mirroring into it triggers
+        exactly one settings write, so no page can disagree with another.
+        """
+        if self._suspend_changes:
+            return
+        active = row.get_active()
+        if self.sw_fingerprint.get_active() != active:
+            self.sw_fingerprint.set_active(active)
+        elif self.fp_page_switch.get_active() != active:
+            self.fp_page_switch.set_active(active)
+        else:
+            self.on_setting_changed()
+
+    def _fingerprint_backend(self):
+        backend = getattr(self, "_fp_backend", None)
+        if backend is None:
+            try:
+                from faceid_app.fingerprint_ui import FprintBackend
+                backend = FprintBackend()
+                self._fp_backend = backend
+            except Exception as e:
+                logging.getLogger("faceid_app").warning(
+                    "fingerprint backend unavailable: %s", e)
+                return None
+        backend.refresh_state()
+        return backend
+
+    def on_add_fingerprint_identity(self, _b) -> None:
+        from faceid_app.fingerprint_ui import (
+            FINGER_LABELS, FingerprintEnrollDialog)
+        backend = self._fingerprint_backend()
+        if backend is None or not backend.has_device:
+            self.toast("No fingerprint reader detected")
+            return
+        try:
+            enrolled = backend.list_enrolled_fingers()
+        except Exception:
+            enrolled = []
+        available = [f for f in FINGER_LABELS if f not in enrolled]
+        if not available:
+            self.toast("Every supported finger is already enrolled")
+            return
+        try:
+            dlg = FingerprintEnrollDialog(
+                self, backend, available[0], on_done=self.refresh)
+            dlg.present()
+        except Exception as e:
+            self.toast(f"Cannot open fingerprint enrollment: {e}")
+
+    def on_test_fingerprint_identity(self, _b) -> None:
+        backend = self._fingerprint_backend()
+        try:
+            enrolled = backend.list_enrolled_fingers() if backend else []
+        except Exception:
+            enrolled = []
+        if not enrolled:
+            self.toast("No fingerprint identity enrolled — add one first")
+            return
+
+        def done(_obj, status, _flag):
+            if status == "verify-match":
+                self.toast("Fingerprint identity: match")
+            elif status == "verify-no-match":
+                self.toast("Fingerprint identity: no match — try again")
+            elif status:
+                self.toast(f"Fingerprint identity: {status}")
+
+        try:
+            sid = backend.connect("verify-status", done)
+            backend.start_verify(enrolled[0])
+        except Exception as e:
+            self.toast(f"Cannot test fingerprint: {e}")
+            return
+
+        def cleanup():
+            try:
+                backend.disconnect(sid)
+            except Exception:
+                pass
+            try:
+                backend.stop_verify()
+            except Exception:
+                pass
+            return False
+
+        GLib.timeout_add(6000, cleanup)
+
+    def on_test_fingerprint_sensor(self, _b) -> None:
+        backend = self._fingerprint_backend()
+        if backend is None or not backend.has_device:
+            self.toast("Fingerprint sensor: no reader detected")
+            return
+        try:
+            prints = len(backend.list_enrolled_fingers())
+        except Exception:
+            prints = 0
+        self.toast(f"Fingerprint sensor detected — {prints} print(s) enrolled")
 
     def on_enroll(self, _b) -> None:
         """Ask for a name (the unlock id), then open the wizard.

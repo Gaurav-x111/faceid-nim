@@ -4,11 +4,14 @@
 //! embeddings and liveness cues. It never receives templates, and its
 //! answer is evidence, not a decision.
 
+use crate::supervisor::Supervisor;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
@@ -239,11 +242,26 @@ pub struct ScanEvidence {
 
 pub struct Worker {
     socket: PathBuf,
+    supervisor: Option<Arc<Supervisor>>,
 }
 
 impl Worker {
+    /// Direct-socket constructor. Production always uses
+    /// [`Worker::with_supervisor`]; this remains for tests and for the
+    /// legacy dev socket path exercised by unit tests.
+    #[cfg(test)]
     pub fn new(socket: PathBuf) -> Self {
-        Self { socket }
+        Self {
+            socket,
+            supervisor: None,
+        }
+    }
+
+    pub fn with_supervisor(socket: PathBuf, supervisor: Arc<Supervisor>) -> Self {
+        Self {
+            socket,
+            supervisor: Some(supervisor),
+        }
     }
 
     /// Run one scan. Progress events are forwarded to `tx` so the
@@ -267,9 +285,66 @@ impl Worker {
         guide_tx: Option<mpsc::Sender<(String, String)>>,
         device: Option<String>,
     ) -> Result<ScanEvidence> {
-        let mut stream = UnixStream::connect(&self.socket)
-            .await
-            .with_context(|| format!("connect worker at {}", self.socket.display()))?;
+        self.scan_with_deadline(
+            id, mode, strict, timeout_ms, challenge, tx, preview_tx, ir_device, guide_tx, device,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scan_with_deadline(
+        &self,
+        id: &str,
+        mode: &str,
+        strict: &str,
+        timeout_ms: u64,
+        challenge: bool,
+        tx: Option<mpsc::Sender<Progress>>,
+        preview_tx: Option<mpsc::Sender<Vec<u8>>>,
+        ir_device: Option<String>,
+        guide_tx: Option<mpsc::Sender<(String, String)>>,
+        device: Option<String>,
+        deadline: Option<Instant>,
+    ) -> Result<ScanEvidence> {
+        match &self.supervisor {
+            Some(sup) => {
+                let fallback = Duration::from_millis(timeout_ms.saturating_add(3000));
+                sup.run(deadline, fallback, move |stream| {
+                    Self::scan_stream(
+                        stream, id, mode, strict, timeout_ms, challenge, tx, preview_tx, ir_device,
+                        guide_tx, device,
+                    )
+                })
+                .await
+            }
+            None => {
+                let stream = UnixStream::connect(&self.socket)
+                    .await
+                    .with_context(|| format!("connect worker at {}", self.socket.display()))?;
+                Self::scan_stream(
+                    stream, id, mode, strict, timeout_ms, challenge, tx, preview_tx, ir_device,
+                    guide_tx, device,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_stream(
+        mut stream: UnixStream,
+        id: &str,
+        mode: &str,
+        strict: &str,
+        timeout_ms: u64,
+        challenge: bool,
+        tx: Option<mpsc::Sender<Progress>>,
+        preview_tx: Option<mpsc::Sender<Vec<u8>>>,
+        ir_device: Option<String>,
+        guide_tx: Option<mpsc::Sender<(String, String)>>,
+        device: Option<String>,
+    ) -> Result<ScanEvidence> {
         let mut req = serde_json::json!({
             "op": "scan", "id": id, "mode": mode,
             "timeout_ms": timeout_ms, "strict": strict, "challenge": challenge,
@@ -287,8 +362,10 @@ impl Worker {
         let (rd, _wr) = stream.into_split();
         let mut lines = BufReader::new(rd).lines();
         // Generous slack over the worker's own timeout, so a hung
-        // worker cannot hang the PAM stack indefinitely.
-        let budget = Duration::from_millis(timeout_ms + 3000);
+        // worker cannot hang the PAM stack indefinitely. The supervisor
+        // also enforces RuntimeMaxUSec, so this is only the read-side
+        // watchdog for the direct/dev socket.
+        let budget = Duration::from_millis(timeout_ms.saturating_add(3000));
 
         loop {
             let line = match timeout(budget, lines.next_line()).await {
@@ -332,11 +409,20 @@ impl Worker {
                     // adversarial evidence is rejected before matching —
                     // never normalized into an accepted sample.
                     validate_scan_evidence(&embeddings, &liveness, &spectrum, luma)?;
+                    let usable = match stats {
+                        Some(s) => s.usable,
+                        // Legacy/test workers omit stats. Their explicit
+                        // embeddings are the usable evidence.
+                        None => embeddings.len() as u64,
+                    };
+                    if usable == 0 {
+                        return Err(anyhow!("worker returned no usable frames"));
+                    }
                     return Ok(ScanEvidence {
                         embeddings,
                         model_id,
                         liveness,
-                        usable: stats.map(|s| s.usable).unwrap_or(0),
+                        usable,
                         spectrum,
                         luma,
                     });
@@ -364,6 +450,9 @@ impl Worker {
     }
 
     pub async fn ping(&self) -> bool {
+        if self.supervisor.is_some() {
+            return self.capabilities().await.is_ok();
+        }
         let Ok(mut s) = UnixStream::connect(&self.socket).await else {
             return false;
         };
@@ -381,6 +470,25 @@ impl Worker {
         )
     }
 
+    /// Reachability plus capabilities for Diagnostics. With a transient
+    /// supervisor this is one probe, not a ping followed by a second
+    /// worker launch.
+    pub async fn probe(&self) -> (bool, Option<Capabilities>) {
+        if self.supervisor.is_none() {
+            let up = self.ping().await;
+            let caps = if up {
+                self.capabilities().await.ok()
+            } else {
+                None
+            };
+            return (up, caps);
+        }
+        match self.capabilities().await {
+            Ok(c) => (true, Some(c)),
+            Err(_) => (false, None),
+        }
+    }
+
     /// Ask the worker what it can actually do here.
     ///
     /// This is also the daemon's only positive evidence that the models
@@ -391,9 +499,21 @@ impl Worker {
     /// reports, and it is deliberately conservative -- no reply means
     /// "not known to be ready", never an optimistic guess.
     pub async fn capabilities(&self) -> Result<Capabilities> {
-        let mut s = UnixStream::connect(&self.socket)
-            .await
-            .with_context(|| format!("connect worker at {}", self.socket.display()))?;
+        match &self.supervisor {
+            Some(sup) => {
+                sup.run(None, Duration::from_secs(20), Self::capabilities_stream)
+                    .await
+            }
+            None => {
+                let s = UnixStream::connect(&self.socket)
+                    .await
+                    .with_context(|| format!("connect worker at {}", self.socket.display()))?;
+                Self::capabilities_stream(s).await
+            }
+        }
+    }
+
+    async fn capabilities_stream(mut s: UnixStream) -> Result<Capabilities> {
         s.write_all(b"{\"op\":\"capabilities\",\"id\":\"c\"}\n")
             .await?;
         s.flush().await?;

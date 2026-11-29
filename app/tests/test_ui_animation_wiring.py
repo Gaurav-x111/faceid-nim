@@ -21,7 +21,7 @@ from faceid_app import main, openings
 def test_pages_order():
     names = [n for n, _l, _i in main.PAGES]
     assert names == ["overview", "identities", "cameras", "security",
-                     "settings", "diagnostics"]
+                     "settings", "fingerprint", "diagnostics"]
     assert "opening" not in names
 
 

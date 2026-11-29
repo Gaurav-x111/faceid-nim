@@ -16,11 +16,15 @@ mod authz;
 mod config;
 mod dbus;
 mod enroll;
+mod fingerprint;
+mod fingerprint_dbus;
 mod ipc;
+mod lockfile;
 mod matcher;
 mod policy;
 mod session;
 mod store;
+mod supervisor;
 mod worker;
 
 use anyhow::{Context, Result};
@@ -45,7 +49,12 @@ async fn main() -> Result<()> {
     let cfg_path =
         PathBuf::from(std::env::var("FACEID_CONFIG").unwrap_or_else(|_| CONFIG_PATH.into()));
     let mut cfg = Config::load(&cfg_path);
-    cfg.validate();
+    // Fail closed: an unsanitizable configuration (unknown finger names)
+    // must never degrade into a chain that half-does what the admin asked.
+    if let Err(e) = cfg.validate() {
+        tracing::error!("invalid configuration in {}: {e}", cfg_path.display());
+        anyhow::bail!("{e}");
+    }
     tracing::info!(
         "starting faceid-nimd (enabled={}, strictness={})",
         cfg.enabled,
@@ -59,18 +68,55 @@ async fn main() -> Result<()> {
         );
     }
 
+    // Fail closed: a second daemon racing for the camera, or an unsafe
+    // /run/faceid-nim, must stop us before we expose any interface. The
+    // password keeps working whenever the daemon refuses to start.
+    lockfile::prepare_runtime_dir().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let _daemon_lock = lockfile::DaemonLock::acquire().map_err(|e| anyhow::anyhow!("{e}"))?;
+
     let store = Arc::new(store::Store::open(&cfg.data_dir).context("open template store")?);
     let audit = Arc::new(audit::Audit::new(&cfg.audit_log));
     audit.configure_timeline(&cfg.timeline_log, cfg.timeline_enabled);
-    let worker = Arc::new(worker::Worker::new(cfg.worker_socket.clone()));
+    // Per-scan workers are transient systemd services. If the system bus
+    // is unavailable or startup recovery cannot confirm that stale
+    // workers are gone, we must NOT serve: readiness stays false, the
+    // D-Bus name is not claimed and the auth socket is not exposed, so
+    // PAM falls through to the password. There is deliberately no
+    // persistent-socket fallback in daemon mode.
+    let spec = supervisor::SupervisorConfig::packaged(cfg.worker_socket.clone());
+    let backend = supervisor::Systemd::connect(spec.clone())
+        .await
+        .context("connect to systemd for per-scan workers")?;
+    let sup = supervisor::Supervisor::new(backend, Arc::new(supervisor::RealConnector), spec);
+    // Kill leftovers from a previous daemon before serving. A failure
+    // here means a stale worker may still own the camera, so refuse.
+    sup.sweep()
+        .await
+        .context("startup recovery of stale workers")?;
+    let worker = Arc::new(worker::Worker::with_supervisor(
+        cfg.worker_socket.clone(),
+        sup,
+    ));
     let auth_sock = cfg.auth_socket.clone();
     let cfg = Arc::new(Mutex::new(cfg));
 
     let (state_tx, state_rx) = mpsc::channel::<(ScanState, f32, String)>(64);
+    // Fingerprint is optional: fprintd may not be installed, and the
+    // system bus may be unreachable. In both cases the leg must read as
+    // Unavailable (password fallback), never as a judgment. The bus
+    // connection is independent of the one Daemon1 claims below.
+    let fprint: Arc<dyn fingerprint::DynFprint> = match zbus::Connection::system().await {
+        Ok(conn) => Arc::new(fingerprint::Client::new(fingerprint::Fprintd::new(conn))),
+        Err(e) => {
+            tracing::warn!("system bus unavailable for fprintd: {e}; fingerprint disabled");
+            Arc::new(fingerprint::Client::new(fingerprint::UnavailableBackend))
+        }
+    };
     let engine = Arc::new(Engine {
         cfg: cfg.clone(),
         store: store.clone(),
         worker: worker.clone(),
+        fprint: fprint.clone(),
         policy: Arc::new(Mutex::new(policy::Policy::default())),
         audit: audit.clone(),
         state_tx,
@@ -82,7 +128,7 @@ async fn main() -> Result<()> {
     // settings app stop working, but face unlock itself must not.
     // Build the connection first, then register the object on it --
     // Daemon1 needs the connection to ask the bus who a caller is.
-    match connect_bus(&cfg, &cfg_path, &store, &engine, &worker).await {
+    match connect_bus(&cfg, &cfg_path, &store, &engine, &worker, fprint.clone()).await {
         Ok(conn) => {
             tracing::info!("claimed org.faceidnim.Daemon1 on the system bus");
             tokio::spawn(dbus::run_signal_pump(conn, state_rx));
@@ -120,6 +166,7 @@ async fn connect_bus(
     store: &Arc<store::Store>,
     engine: &Arc<Engine>,
     worker: &Arc<worker::Worker>,
+    fprint: Arc<dyn fingerprint::DynFprint>,
 ) -> Result<zbus::Connection> {
     let conn = zbus::connection::Builder::system()?
         .name("org.faceidnim.Daemon1")?
@@ -141,6 +188,12 @@ async fn connect_bus(
         .at(
             "/org/faceidnim/Enrollment1",
             enroll::Enrollment1::new(cfg.clone(), store.clone(), worker.clone(), conn.clone()),
+        )
+        .await?;
+    conn.object_server()
+        .at(
+            "/org/faceidnim/Fingerprint1",
+            fingerprint_dbus::Fingerprint1::new(fprint, conn.clone()),
         )
         .await?;
     Ok(conn)

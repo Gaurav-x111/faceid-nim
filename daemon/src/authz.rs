@@ -161,6 +161,33 @@ mod tests {
             idx = elem_end + 1;
         }
         assert_eq!(enumerated, 6, "expected 6 enumerated Enrollment1 members");
+
+        // Fingerprint1 is the app-side print management API. Same rule:
+        // every method must be enumerated, never a blanket allow.
+        for member in ["GetState", "EnrollFinger", "DeleteFinger", "VerifyFinger"] {
+            assert!(
+                bus.contains(&format!("send_member=\"{member}\"")),
+                "Fingerprint1 member {member} must be explicitly allowed"
+            );
+        }
+        let mut idx = 0;
+        let mut fp_enumerated = 0;
+        while let Some(pos) = bus[idx..].find("send_interface=\"org.faceidnim.Fingerprint1\"") {
+            let abs_pos = idx + pos;
+            let elem_start = bus[..abs_pos].rfind("<allow").expect("allow element");
+            let elem_end = bus[abs_pos..].find('>').expect("element end") + abs_pos;
+            let elem = &bus[elem_start..=elem_end];
+            assert!(
+                elem.contains("send_member="),
+                "blanket Fingerprint1 allow (no send_member): {elem}"
+            );
+            fp_enumerated += 1;
+            idx = elem_end + 1;
+        }
+        assert_eq!(
+            fp_enumerated, 4,
+            "expected 4 enumerated Fingerprint1 members"
+        );
     }
 
     /// 1B-2 regression: the TestScan action must stay promptless for

@@ -15,6 +15,7 @@ name = "faceid-nimd"
 path = "src/main.rs"
 
 [dependencies]
+async-trait = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal"] }
 zbus = { version = "4", default-features = false, features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }

@@ -247,8 +247,9 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags,
     }
 
     if (snprintf(req, sizeof(req),
-                 "{\"op\":\"auth\",\"user\":\"%s\",\"service\":\"%s\"}\n",
-                 euser, eservice) >= (int)sizeof(req)) {
+                 "{\"op\":\"auth\",\"user\":\"%s\",\"service\":\"%s\","
+                 "\"timeout_ms\":%ld}\n",
+                 euser, eservice, timeout_ms) >= (int)sizeof(req)) {
         close(fd);
         return PAM_AUTHINFO_UNAVAIL;
     }

@@ -51,6 +51,30 @@ pub struct Config {
     /// Empty by default: no one is excluded.
     #[serde(default)]
     pub exclude_users: Vec<String>,
+    /// Opt-in fingerprint fallback (fprintd) after a face deny or
+    /// timeout. Off until the user turns it on, like `enabled`: an
+    /// install or upgrade must never change how the machine
+    /// authenticates. The session chain consults this only at the
+    /// decision table's eligible outcomes and its fingerprint-only
+    /// path; every "NEVER" gate wins over this switch.
+    #[serde(default)]
+    pub fingerprint: bool,
+    /// How long the fingerprint leg may run after the face leg has
+    /// finished. Clamped to 1000..=10000 in validate(): it is a
+    /// budget WITHIN the PAM deadline, never an excuse to extend it.
+    #[serde(default = "default_fingerprint_after_face_ms")]
+    pub fingerprint_after_face_ms: u64,
+    /// Restrict which fingers may VERIFY ("any" semantics when
+    /// empty, per fprintd's press-device default). Never restricts
+    /// enrollment; empty by default so every enrolled finger works.
+    /// Every entry must be a real fprintd 1.94.x finger name; with
+    /// several entries each configured finger is verified in turn
+    /// within the leg's window. A name outside the vocabulary is a
+    /// hard configuration error: the daemon refuses to start (and
+    /// SetSettings refuses the change) rather than silently ignoring
+    /// an entry the admin wrote down.
+    #[serde(default)]
+    pub fingers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +127,10 @@ fn default_timeline_log() -> PathBuf {
     PathBuf::from("/var/log/faceid-nim/timeline.jsonl")
 }
 
+fn default_fingerprint_after_face_ms() -> u64 {
+    5000
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -141,6 +169,9 @@ impl Default for Config {
             timeline_enabled: false,
             timeline_log: default_timeline_log(),
             exclude_users: Vec::new(),
+            fingerprint: false,
+            fingerprint_after_face_ms: default_fingerprint_after_face_ms(),
+            fingers: Vec::new(),
         }
     }
 }
@@ -217,12 +248,44 @@ impl Config {
         if self.require_attention != incoming.require_attention {
             out.push("require_attention");
         }
+        // Fingerprint policy is biometric-policy: enabling or
+        // disabling the finger leg demands the same admin action as
+        // enabling face unlock. The window is cosmetic ("how long a
+        // fallback may run once the face leg has already finished")
+        // and stays on the weaker path, like camera/mode.
+        if self.fingerprint != incoming.fingerprint {
+            out.push("fingerprint");
+        }
+        if self.fingers != incoming.fingers {
+            out.push("fingers");
+        }
         out
     }
 
     /// Fail closed on a nonsense threshold rather than authenticating
-    /// everyone who walks past.
-    pub fn validate(&mut self) {
+    /// everyone who walks past. Returns an error (not just a clamp)
+    /// for configurations that cannot be meaningfully sanitized:
+    /// unknown finger names, because a partial restriction would look
+    /// like policy while not doing what the admin thinks it does.
+    pub fn validate(&mut self) -> Result<(), String> {
+        // `fingers` is validated BEFORE anything is clamped: a wrong
+        // name must not be neuanced into silence. Duplicates are
+        // reported too -- the verify rotation would start the same
+        // finger twice, and a config that asks for that almost always
+        // means a copy-paste slip the admin should see.
+        let mut bad: Vec<&str> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for f in &self.fingers {
+            if !crate::fingerprint::is_known_finger(f) || !seen.insert(f.as_str()) {
+                bad.push(f);
+            }
+        }
+        if !bad.is_empty() {
+            return Err(format!(
+                "fingers: {bad:?}: every entry must be one of {:?} and appear once",
+                crate::fingerprint::FINGER_NAMES
+            ));
+        }
         if !(0.0..=1.0).contains(&self.tau) {
             tracing::error!(
                 "tau {} out of range; clamping to 0.9 (fail closed)",
@@ -239,6 +302,8 @@ impl Config {
         self.scan_timeout_ms = self.scan_timeout_ms.clamp(500, 15_000);
         self.max_failures = self.max_failures.clamp(1, 20);
         self.lockout_secs = self.lockout_secs.clamp(10, 3600);
+        self.fingerprint_after_face_ms = self.fingerprint_after_face_ms.clamp(1_000, 10_000);
+        Ok(())
     }
 }
 
@@ -451,5 +516,196 @@ mod tests {
         assert!(cur
             .protected_settings_changed(&c)
             .contains(&"require_attention"));
+    }
+
+    // ---- fingerprint keys (Stage 2: configuration only) ---------------
+
+    /// Stage 2 gate: a pre-fingerprint config must deserialize and
+    /// keep the fingerprint leg OFF. An upgrade that silently enables
+    /// a new biometric path is exactly what the default forbids.
+    #[test]
+    fn old_config_without_fingerprint_keys_stays_disabled() {
+        let c = parse(concat!(
+            "enabled = true\n",
+            "strictness = \"light\"\n",
+            "mode = \"auto\"\n",
+            "camera = \"/dev/video1\"\n",
+            "ir_camera = \"/dev/video3\"\n",
+        ));
+        assert!(!c.fingerprint, "upgrade must not enable fingerprint");
+        assert_eq!(c.fingerprint_after_face_ms, 5000);
+        assert!(c.fingers.is_empty());
+    }
+
+    #[test]
+    fn fingerprint_defaults() {
+        let c = Config::default();
+        assert!(!c.fingerprint);
+        assert_eq!(c.fingerprint_after_face_ms, 5000);
+        assert!(c.fingers.is_empty());
+    }
+
+    /// The keys the staging plan will soon act on must round-trip
+    /// through the TOML on disk exactly like the camera keys do.
+    #[test]
+    fn fingerprint_keys_roundtrip() {
+        let c = Config {
+            fingerprint: true,
+            fingerprint_after_face_ms: 4200,
+            fingers: vec!["right-index-finger".into(), "left-thumb".into()],
+            ..Config::default()
+        };
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "faceid-cfg-fp-roundtrip-{}.toml",
+            std::process::id()
+        ));
+        assert!(c.save(&p).is_ok());
+        let back = parse(&std::fs::read_to_string(&p).unwrap());
+        let _ = std::fs::remove_file(&p);
+        assert!(back.fingerprint);
+        assert_eq!(back.fingerprint_after_face_ms, 4200);
+        assert_eq!(
+            back.fingers,
+            vec!["right-index-finger".to_string(), "left-thumb".to_string()]
+        );
+    }
+
+    /// The window is a budget inside the PAM deadline, never an excuse
+    /// to extend it: out-of-range values clamp to the same 1000..=10000
+    /// envelope validate() enforces, both directions.
+    #[test]
+    fn fingerprint_window_clamps_in_validate() {
+        let mut c = parse("fingerprint_after_face_ms = 100\n");
+        assert_eq!(
+            c.fingerprint_after_face_ms, 100,
+            "load must not clamp; validate does"
+        );
+        c.validate().expect("in-range clamped value valid");
+        assert_eq!(c.fingerprint_after_face_ms, 1_000);
+
+        let mut c = parse("fingerprint_after_face_ms = 99999\n");
+        c.validate().expect("clamped to the envelope, valid");
+        assert_eq!(c.fingerprint_after_face_ms, 10_000);
+
+        let mut c = parse("fingerprint_after_face_ms = 2500\n");
+        c.validate().expect("pass-through value valid");
+        assert_eq!(
+            c.fingerprint_after_face_ms, 2500,
+            "in-range values pass through"
+        );
+    }
+
+    /// The `fingers` list is validated against fprintd's actual finger
+    /// vocabulary, hard-fail (no clamp): fprintd stocks its tempfile
+    /// database at exact names, so "any", "index-finger" or a typo
+    /// would silently mean "no restriction" and look like policy.
+    #[test]
+    fn fingers_must_be_vocabulary_duplicates_or_errors() {
+        // The defaults and a valid list pass.
+        Config::default().validate().expect("defaults valid");
+        let mut c = parse("fingers = [\"right-index-finger\", \"left-thumb\"]\n");
+        c.validate().expect("valid names pass");
+        // Every documented vocabulary name is accepted, all ten.
+        let mut c = parse(&format!(
+            "fingers = [{}]\n",
+            crate::fingerprint::FINGER_NAMES
+                .iter()
+                .map(|f| format!("{f:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        c.validate().expect("all ten vocabulary names pass");
+
+        for bad in [
+            "any",
+            "index-finger",
+            "right-thumb-finger",
+            "Right-Index-Finger",
+        ] {
+            let mut c = parse(&format!("fingers = [\"{bad}\"]"));
+            let err = c
+                .validate()
+                .expect_err(&format!("reject {bad:?} with a hard error"));
+            assert!(
+                err.contains(bad),
+                "the error must name the offending entry: {err}"
+            );
+            assert!(
+                err.contains("right-index-finger"),
+                "the error must list the vocabulary so an admin can fix it: {err}"
+            );
+        }
+        // Duplicates reject too: verify would start the same finger
+        // twice, which is a synonym for a copy-paste slip.
+        let mut c = parse("fingers = [\"right-index-finger\", \"right-index-finger\"]\n");
+        let err = c.validate().expect_err("duplicate names reject");
+        assert!(
+            err.contains("right-index-finger"),
+            "the error must name the duplicate: {err}"
+        );
+        // Case matters in fprintd's vocabulary; titles reject rather
+        // than silently widen.
+        let mut c = parse("fingers = [\"Right-Index-Finger\"]\n");
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn fingerprint_protected_settings_diffing() {
+        let cur = Config::default();
+        assert!(cur.protected_settings_changed(&cur.clone()).is_empty());
+        // Enabling / disabling the finger leg is biometric policy and
+        // flags like every other protected key.
+        let c = Config {
+            fingerprint: true,
+            ..Config::default()
+        };
+        assert!(cur.protected_settings_changed(&c).contains(&"fingerprint"));
+        // A finger allow-list is also authorization-relevant policy.
+        let c = Config {
+            fingers: vec!["right-index-finger".into()],
+            ..Config::default()
+        };
+        assert!(cur.protected_settings_changed(&c).contains(&"fingers"));
+        // The window is fallback budget, not biometric policy...
+        let c = Config {
+            fingerprint_after_face_ms: 9000,
+            ..Config::default()
+        };
+        assert!(
+            cur.protected_settings_changed(&c).is_empty(),
+            "window-only change must stay cosmetic"
+        );
+        // ...and a no-op resend changes nothing: the daemon compares
+        // incoming settings against the LIVE config, so a
+        // fingerprint-enabled configuration that is resent untouched
+        // is cosmetic, exactly like the camera/mode no-op in
+        // protected_settings_diffing above.
+        let both = Config {
+            fingerprint: true,
+            fingerprint_after_face_ms: 4200,
+            fingers: vec!["left-thumb".into()],
+            ..Config::default()
+        };
+        assert!(both.protected_settings_changed(&both.clone()).is_empty());
+    }
+
+    /// Fingerprint settings must not disturb the shipped-default
+    /// contract pinned by `default_allowed_services_exclude_privileged_paths`
+    /// and the postinst config tests: an untouched machine config
+    /// without fingerprint keys keeps its values after the struct
+    /// gained three new fields.
+    #[test]
+    fn generated_postinst_config_ignores_fingerprint_extension() {
+        let c = parse(concat!(
+            "enabled = false\n",
+            "mode = \"auto\"\n",
+            "camera = \"/dev/video1\"\n",
+            "ir_camera = \"/dev/video3\"\n",
+        ));
+        assert_eq!(c.camera, "/dev/video1");
+        assert_eq!(c.mode, CameraMode::Auto);
+        assert!(!c.fingerprint);
+        assert_eq!(c.fingerprint_after_face_ms, 5000);
     }
 }

@@ -72,6 +72,18 @@ def test_enrollment_members_enumerated():
         assert "send_member=" in a, f"member-less Enrollment1 allow: {a}"
 
 
+def test_fingerprint_members_enumerated():
+    text = _text(CONF)
+    for member in ("GetState", "EnrollFinger", "DeleteFinger", "VerifyFinger"):
+        assert f'send_member="{member}"' in text, member
+    allows = re.findall(r"<allow\b[^>]*>", text)
+    fp_allows = [a for a in allows
+                 if "Fingerprint1" in a and "receive_" not in a]
+    assert fp_allows, "no Fingerprint1 send rules found"
+    for a in fp_allows:
+        assert "send_member=" in a, f"member-less Fingerprint1 allow: {a}"
+
+
 def test_polkit_policy_parses_as_xml():
     # Same disease as the D-Bus file: polkitd silently skips what it
     # cannot parse, so org.faceidnim.test never registered and every

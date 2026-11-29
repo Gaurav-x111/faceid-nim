@@ -271,7 +271,7 @@ def _serve(engine: ScanEngine, args) -> int:
     return 0
 
 
-def _session(engine: ScanEngine, conn: socket.socket, args) -> None:
+def _session(engine: ScanEngine, conn: socket.socket, args, stopping=None) -> None:
     def send(obj: dict) -> None:
         try:
             conn.sendall(encode(obj))
@@ -285,6 +285,8 @@ def _session(engine: ScanEngine, conn: socket.socket, args) -> None:
         except OSError:
             return
         if not chunk:
+            return
+        if stopping is not None and stopping.is_set():
             return
         buf += chunk
         if len(buf) > (1 << 20):

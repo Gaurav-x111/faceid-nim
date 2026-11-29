@@ -11,6 +11,7 @@
 
 use crate::audit::{Audit, Event};
 use crate::config::{Config, Strictness};
+use crate::fingerprint::{DynFprint, FprintError, Verdict as FpVerdict};
 use crate::matcher::vote;
 use crate::policy::{Policy, Verdict};
 use crate::store::Store;
@@ -18,7 +19,20 @@ use crate::worker::{Progress, Worker};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
+
+// Stage messages for the PAM/terminal caller, scoped to ONE auth attempt.
+// A task-local keeps overlapping scans from cross-talking: a fallback in
+// one attempt must never print into another user's password prompt.
+tokio::task_local! {
+    pub static INFO_TX: mpsc::UnboundedSender<String>;
+}
+
+/// Stage text printed by pam_info on non-GNOME desktops and in terminals.
+/// The password escape hatch is stated explicitly because there is no
+/// always-visible password box in a terminal prompt.
+pub const FACE_SCANNING_INFO: &str = "Scanning face… (or enter password)";
+pub const FINGERPRINT_FALLBACK_INFO: &str = "Place finger on reader (or enter password)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanState {
@@ -28,6 +42,9 @@ pub enum ScanState {
     Searching,
     Verifying,
     Matched,
+    /// The face leg finished without a match; the reader is now up.
+    /// The GNOME HUD maps this to "Place finger on reader".
+    FingerprintFallback,
     Rejected,
     Timeout,
     CameraError,
@@ -41,6 +58,7 @@ impl ScanState {
             Self::Searching => "searching",
             Self::Verifying => "verifying",
             Self::Matched => "matched",
+            Self::FingerprintFallback => "fprint_fallback",
             Self::Rejected => "rejected",
             Self::Timeout => "timeout",
             Self::CameraError => "camera_error",
@@ -72,10 +90,51 @@ impl AuthOutcome {
     }
 }
 
+/// Default overall budget for one attempt when the caller did not send
+/// one. Matches the PAM module's 8 s default; `ipc` overrides it with
+/// the module's configured `timeout=`.
+pub const DEFAULT_AUTH_BUDGET: Duration = Duration::from_secs(8);
+
+/// How the face leg ended, before any fingerprint fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FaceOutcome {
+    /// Liveness denied (or a required confirm was missing): never fall
+    /// back to fingerprint.
+    LivenessVeto,
+    /// A judged recognition failure.
+    Mismatch,
+    /// Camera/worker infrastructure failure.
+    Unavailable,
+    /// The scan ran out of time without a judgment.
+    Timeout,
+}
+
+/// Raw outcome of the fingerprint leg.
+enum FpResult {
+    Match(String),
+    NoMatch,
+    Unavailable(String),
+    Timeout,
+    DeadlineExpired,
+    /// Not applicable: no device, no prints, nothing configured, etc.
+    /// The caller falls back to the face result.
+    Skipped(String),
+}
+
+/// Fingerprint leg translated into a final decision (or a skip).
+enum FpDecision {
+    Decided(AuthOutcome, &'static str, String),
+    Skipped(String),
+}
+
 pub struct Engine {
     pub cfg: Arc<Mutex<Config>>,
     pub store: Arc<Store>,
     pub worker: Arc<Worker>,
+    /// Optional fingerprint leg (fprintd). Always present; the
+    /// no-hardware/no-service case is an `UnavailableBackend`, so the
+    /// decision code never has to special-case a missing client.
+    pub fprint: Arc<dyn DynFprint>,
     pub policy: Arc<Mutex<Policy>>,
     pub audit: Arc<Audit>,
     /// Broadcast of (state, progress, reason) for the shell pill.
@@ -98,7 +157,27 @@ impl Engine {
         let _ = self.state_tx.send((s, p, reason.to_string())).await;
     }
 
+    /// Deliver a stage line to the caller's PAM prompt, if this attempt
+    /// has one. Never fatal: a TestScan or a unit test has no socket.
+    fn emit_info(text: &str) {
+        let _ = INFO_TX.try_with(|tx| tx.send(text.to_string()));
+    }
+
     pub async fn authenticate(&self, uid: u32, service: &str) -> AuthOutcome {
+        self.authenticate_with_budget(uid, service, Instant::now() + DEFAULT_AUTH_BUDGET)
+            .await
+    }
+
+    /// Like `authenticate`, but bounded by one absolute deadline shared
+    /// by the face and fingerprint legs. `ipc` computes it from the PAM
+    /// module's timeout; each leg subtracts from it, so a second leg can
+    /// never extend the caller's budget.
+    pub async fn authenticate_with_budget(
+        &self,
+        uid: u32,
+        service: &str,
+        deadline: Instant,
+    ) -> AuthOutcome {
         let cfg = { self.cfg.lock().await.clone() };
         let t0 = Instant::now();
         let no_cues: Vec<String> = Vec::new();
@@ -172,28 +251,28 @@ impl Engine {
         // Guest / excluded users fall through to password before the
         // camera ever opens. Lookup is best-effort: an unresolvable uid
         // is never excluded (fail open to normal flow, fail closed at
-        // match time as usual).
-        if !cfg.exclude_users.is_empty() {
-            let name = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
-                .ok()
-                .flatten()
-                .map(|u| u.name);
-            if name
+        // match time as usual). The name is also what fprintd verifies
+        // against, so resolve it once.
+        let user_name = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+            .ok()
+            .flatten()
+            .map(|u| u.name);
+        if !cfg.exclude_users.is_empty()
+            && user_name
                 .as_deref()
                 .is_some_and(|n| cfg.exclude_users.iter().any(|e| e == n))
-            {
-                log(
-                    "refused",
-                    "user_excluded",
-                    &no_cues,
-                    cfg.strictness.as_str(),
-                    None,
-                    0,
-                    "unknown",
-                    None,
-                );
-                return AuthOutcome::unavailable(Verdict::Disabled.user_message());
-            }
+        {
+            log(
+                "refused",
+                "user_excluded",
+                &no_cues,
+                cfg.strictness.as_str(),
+                None,
+                0,
+                "unknown",
+                None,
+            );
+            return AuthOutcome::unavailable(Verdict::Disabled.user_message());
         }
         // Per-uid attempt lock (audit BLOCKER 1, option (a)): held
         // from the policy check below through record_success /
@@ -288,8 +367,128 @@ impl Engine {
             .await;
         pump.abort();
 
-        let ev = match evidence {
-            Ok(e) => e,
+        // The face leg produces a classified outcome; the fingerprint
+        // leg (if enabled and eligible) may then run. Failure accounting
+        // is deferred until the final outcome so one attempt records at
+        // most one failure, whichever leg judged it.
+        let face_outcome;
+        let mut face_reason: String;
+        let mut face_cues: Vec<String> = no_cues.clone();
+        let mut face_notes: Option<serde_json::Map<String, serde_json::Value>> = None;
+        let mut face_valid: u64 = 0;
+        let mut face_spectrum = "unknown".to_string();
+        let mut face_luma: Option<f32> = None;
+
+        match evidence {
+            Ok(ev) => {
+                // ---- liveness first, and on its own --------------------
+                let strict = cfg.strictness;
+                let liveness_ok = if strict == Strictness::Off {
+                    true
+                } else if !ev.liveness.deny.is_empty()
+                    || (cfg.require_attention && !ev.liveness.attention_ok)
+                {
+                    false
+                } else {
+                    strict != Strictness::Heavy || !ev.liveness.confirm.is_empty()
+                };
+
+                // ---- recognition, computed regardless, combined after --
+                let identities = self.store.load_enabled(uid, &ev.model_id);
+                if identities.is_empty() {
+                    self.emit(ScanState::Rejected, 0.0, "").await;
+                    log(
+                        "refused",
+                        "no_identities",
+                        &ev.liveness.deny,
+                        strict.as_str(),
+                        Some(&ev.liveness.notes),
+                        ev.usable,
+                        ev.spectrum.as_str(),
+                        ev.luma,
+                    );
+                    return AuthOutcome::unavailable(Verdict::NoIdentities.user_message());
+                }
+                // Templates carry no name, so build a parallel name index
+                // that maps the best template back to the identity it
+                // enrolled under. Spectrum gate: in auto mode the worker
+                // resolved rgb/ir per scan; only same-spectrum templates
+                // (plus legacy ANY) vote. Empty query spectrum (legacy
+                // worker) matches everything.
+                let qtag = crate::store::spectrum_tag(&ev.spectrum);
+                let mut templates: Vec<Vec<f32>> = Vec::new();
+                let mut names: Vec<String> = Vec::new();
+                for ident in &identities {
+                    for (ix, t) in ident.templates.iter().enumerate() {
+                        let tag = ident.spectrum_at(ix);
+                        if qtag != crate::store::SPECTRUM_ANY
+                            && tag != crate::store::SPECTRUM_ANY
+                            && tag != qtag
+                        {
+                            continue;
+                        }
+                        templates.push(t.clone());
+                        names.push(ident.name.clone());
+                    }
+                }
+                let m = if templates.is_empty() {
+                    // No same-spectrum reference: report as no-match with a
+                    // re-enroll flavour downstream (reason carries counts).
+                    vote(&ev.embeddings, &[], cfg.tau, cfg.vote_k, cfg.vote_n)
+                } else {
+                    vote(&ev.embeddings, &templates, cfg.tau, cfg.vote_k, cfg.vote_n)
+                };
+
+                if m.accepted && liveness_ok {
+                    self.policy.lock().await.record_success(uid);
+                    let winner = m
+                        .best_index
+                        .and_then(|ix| names.get(ix))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    self.emit(ScanState::Matched, 1.0, winner).await;
+                    tracing::debug!(uid, best = m.best, passes = m.passes, "accepted");
+                    log(
+                        "success",
+                        winner,
+                        &ev.liveness.deny,
+                        strict.as_str(),
+                        Some(&ev.liveness.notes),
+                        ev.usable,
+                        ev.spectrum.as_str(),
+                        ev.luma,
+                    );
+                    return AuthOutcome {
+                        success: true,
+                        message: String::new(),
+                        unavailable: false,
+                    };
+                }
+
+                face_cues = ev.liveness.deny.clone();
+                face_notes = Some(ev.liveness.notes.clone());
+                face_valid = ev.usable;
+                face_spectrum = ev.spectrum.clone();
+                face_luma = ev.luma;
+                if !liveness_ok {
+                    // A deny cue (or a missing required confirm) vetoes
+                    // the unlock outright: the fingerprint leg must never
+                    // run for a spoof-looking face.
+                    face_outcome = FaceOutcome::LivenessVeto;
+                    face_reason = if !ev.liveness.deny.is_empty() {
+                        format!("liveness_deny:{}", ev.liveness.deny.join("+"))
+                    } else {
+                        "liveness_unconfirmed".to_string()
+                    };
+                } else {
+                    face_outcome = FaceOutcome::Mismatch;
+                    face_reason = if templates.is_empty() {
+                        format!("no_match:no_{}_templates_reenroll_needed", ev.spectrum)
+                    } else {
+                        format!("no_match:{}of{}", m.passes, m.considered)
+                    };
+                }
+            }
             Err(e) => {
                 let reason = e.to_string();
                 // A broken camera or a dead worker must fall through to
@@ -301,150 +500,231 @@ impl Engine {
                     || lower.contains("closed the connection")
                     || lower.contains("no such file")
                     || lower.contains("connection refused");
-                let state = if unavailable {
-                    ScanState::CameraError
+                face_outcome = if unavailable {
+                    FaceOutcome::Unavailable
                 } else {
-                    ScanState::Timeout
+                    FaceOutcome::Timeout
                 };
-                self.emit(state, 0.0, "").await;
-                log(
-                    if unavailable {
-                        "unavailable"
-                    } else {
-                        "timeout"
-                    },
-                    &reason,
-                    &no_cues,
-                    cfg.strictness.as_str(),
-                    None,
-                    0,
-                    "unknown",
-                    None,
-                );
-                return if unavailable {
-                    AuthOutcome::unavailable("Camera unavailable")
-                } else {
-                    AuthOutcome::deny("Face not recognised")
-                };
+                face_reason = reason;
             }
-        };
-
-        // ---- liveness first, and on its own ----------------------------
-        let strict = cfg.strictness;
-        let liveness_ok = if strict == Strictness::Off {
-            true
-        } else if !ev.liveness.deny.is_empty()
-            || (cfg.require_attention && !ev.liveness.attention_ok)
-        {
-            false
-        } else {
-            strict != Strictness::Heavy || !ev.liveness.confirm.is_empty()
-        };
-
-        // ---- recognition, computed regardless, combined after ----------
-        let identities = self.store.load_enabled(uid, &ev.model_id);
-        if identities.is_empty() {
-            self.emit(ScanState::Rejected, 0.0, "").await;
-            log(
-                "refused",
-                "no_identities",
-                &ev.liveness.deny,
-                strict.as_str(),
-                Some(&ev.liveness.notes),
-                ev.usable,
-                ev.spectrum.as_str(),
-                ev.luma,
-            );
-            return AuthOutcome::unavailable(Verdict::NoIdentities.user_message());
         }
-        // Templates carry no name, so build a parallel name index that
-        // maps the best template back to the identity it enrolled under.
-        // Spectrum gate: in auto mode the worker resolved rgb/ir per
-        // scan; only same-spectrum templates (plus legacy ANY) vote.
-        // Empty query spectrum (legacy worker) matches everything.
-        let qtag = crate::store::spectrum_tag(&ev.spectrum);
-        let mut templates: Vec<Vec<f32>> = Vec::new();
-        let mut names: Vec<String> = Vec::new();
-        for ident in &identities {
-            for (ix, t) in ident.templates.iter().enumerate() {
-                let tag = ident.spectrum_at(ix);
-                if qtag != crate::store::SPECTRUM_ANY
-                    && tag != crate::store::SPECTRUM_ANY
-                    && tag != qtag
-                {
-                    continue;
+
+        // ---- optional fingerprint leg ---------------------------------
+        // Eligible only for a judged mismatch or a face-side
+        // infrastructure failure. A liveness veto returns below and can
+        // never reach this code.
+        if cfg.fingerprint && face_outcome != FaceOutcome::LivenessVeto {
+            match user_name.as_deref() {
+                Some(user) => match self.fingerprint_fallback(uid, &cfg, deadline, user).await {
+                    FpDecision::Decided(out, result, reason) => {
+                        log(
+                            result,
+                            &reason,
+                            &face_cues,
+                            cfg.strictness.as_str(),
+                            face_notes.as_ref(),
+                            face_valid,
+                            &face_spectrum,
+                            face_luma,
+                        );
+                        return out;
+                    }
+                    FpDecision::Skipped(why) => {
+                        face_reason = format!("{face_reason};fingerprint_skipped:{why}");
+                    }
+                },
+                None => {
+                    face_reason = format!("{face_reason};fingerprint_skipped:no_user");
                 }
-                templates.push(t.clone());
-                names.push(ident.name.clone());
             }
         }
-        let m = if templates.is_empty() {
-            // No same-spectrum reference: report as no-match with a
-            // re-enroll flavour downstream (reason carries counts).
-            vote(&ev.embeddings, &[], cfg.tau, cfg.vote_k, cfg.vote_n)
-        } else {
-            vote(&ev.embeddings, &templates, cfg.tau, cfg.vote_k, cfg.vote_n)
-        };
 
-        if m.accepted && liveness_ok {
-            self.policy.lock().await.record_success(uid);
-            let winner = m
-                .best_index
-                .and_then(|ix| names.get(ix))
-                .map(String::as_str)
-                .unwrap_or("");
-            self.emit(ScanState::Matched, 1.0, winner).await;
-            tracing::debug!(uid, best = m.best, passes = m.passes, "accepted");
-            log(
-                "success",
-                winner,
-                &ev.liveness.deny,
-                strict.as_str(),
-                Some(&ev.liveness.notes),
-                ev.usable,
-                ev.spectrum.as_str(),
-                ev.luma,
-            );
-            return AuthOutcome {
-                success: true,
-                message: String::new(),
-                unavailable: false,
-            };
+        // ---- face-only finalization (or fingerprint skipped) ----------
+        match face_outcome {
+            FaceOutcome::LivenessVeto | FaceOutcome::Mismatch => {
+                let locked = self.policy.lock().await.record_failure(
+                    uid,
+                    cfg.max_failures,
+                    Duration::from_secs(cfg.lockout_secs),
+                );
+                self.emit(ScanState::Rejected, 0.0, "").await;
+                log(
+                    "failure",
+                    &face_reason,
+                    &face_cues,
+                    cfg.strictness.as_str(),
+                    face_notes.as_ref(),
+                    face_valid,
+                    &face_spectrum,
+                    face_luma,
+                );
+                // The user is told it failed, not why. Cue detail goes to
+                // the audit log, where the attacker cannot read it during
+                // an attempt.
+                AuthOutcome::deny(if locked {
+                    Verdict::LockedOut.user_message()
+                } else {
+                    "Face not recognised"
+                })
+            }
+            FaceOutcome::Unavailable => {
+                self.emit(ScanState::CameraError, 0.0, "").await;
+                log(
+                    "unavailable",
+                    &face_reason,
+                    &face_cues,
+                    cfg.strictness.as_str(),
+                    face_notes.as_ref(),
+                    face_valid,
+                    &face_spectrum,
+                    face_luma,
+                );
+                AuthOutcome::unavailable("Camera unavailable")
+            }
+            FaceOutcome::Timeout => {
+                self.emit(ScanState::Timeout, 0.0, "").await;
+                log(
+                    "timeout",
+                    &face_reason,
+                    &face_cues,
+                    cfg.strictness.as_str(),
+                    face_notes.as_ref(),
+                    face_valid,
+                    &face_spectrum,
+                    face_luma,
+                );
+                AuthOutcome::deny("Face not recognised")
+            }
         }
+    }
 
-        let reason = if !liveness_ok && !ev.liveness.deny.is_empty() {
-            format!("liveness_deny:{}", ev.liveness.deny.join("+"))
-        } else if !liveness_ok {
-            "liveness_unconfirmed".to_string()
-        } else if templates.is_empty() {
-            format!("no_match:no_{}_templates_reenroll_needed", ev.spectrum)
-        } else {
-            format!("no_match:{}of{}", m.passes, m.considered)
+    /// One fingerprint verification leg, bounded by the caller's
+    /// absolute deadline and the configured after-face window (whichever
+    /// is shorter). Distinguishes "not applicable" (skip, fall back to
+    /// the face result) from a real verdict.
+    async fn fingerprint_leg(&self, user: &str, cfg: &Config, deadline: Instant) -> FpResult {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return FpResult::DeadlineExpired;
         };
-        let locked = self.policy.lock().await.record_failure(
-            uid,
-            cfg.max_failures,
-            Duration::from_secs(cfg.lockout_secs),
-        );
-        self.emit(ScanState::Rejected, 0.0, "").await;
-        log(
-            "failure",
-            &reason,
-            &ev.liveness.deny,
-            strict.as_str(),
-            Some(&ev.liveness.notes),
-            ev.usable,
-            ev.spectrum.as_str(),
-            ev.luma,
-        );
-
-        // The user is told it failed, not why. Cue detail goes to the
-        // audit log, where the attacker cannot read it during an attempt.
-        AuthOutcome::deny(if locked {
-            Verdict::LockedOut.user_message()
+        if remaining.is_zero() {
+            return FpResult::DeadlineExpired;
+        }
+        let window = remaining.min(Duration::from_millis(cfg.fingerprint_after_face_ms));
+        if window.is_zero() {
+            return FpResult::DeadlineExpired;
+        }
+        let enrolled = match self.fprint.enrolled_probe(user).await {
+            Ok(v) if v.is_empty() => return FpResult::Skipped("no_enrolled_fingers".into()),
+            Ok(v) => v,
+            Err(FprintError::NoDevice) => return FpResult::Skipped("no_device".into()),
+            Err(FprintError::NoService) => return FpResult::Skipped("no_service".into()),
+            Err(e) => return FpResult::Unavailable(e.to_string()),
+        };
+        // Only claim the device for fingers that are actually enrolled;
+        // an empty configured list keeps fprintd's "any" semantics.
+        let plan: Vec<String> = if cfg.fingers.is_empty() {
+            Vec::new()
         } else {
-            "Face not recognised"
-        })
+            cfg.fingers
+                .iter()
+                .filter(|f| enrolled.iter().any(|e| e == *f))
+                .cloned()
+                .collect()
+        };
+        if !cfg.fingers.is_empty() && plan.is_empty() {
+            return FpResult::Skipped("configured_fingers_not_enrolled".into());
+        }
+        let (tx, mut cancel) = oneshot::channel::<()>();
+        // Dropping the sender retires the cancellation arm: this leg is
+        // owned by the request, not a UI that can withdraw it.
+        drop(tx);
+        let verdict = self
+            .fprint
+            .verify_boxed(user, &plan, window, &mut cancel)
+            .await;
+        match verdict {
+            // Defence in depth: even if the client returns a match, a
+            // verdict that lands at/after the absolute deadline is not
+            // an unlock.
+            FpVerdict::Match(f) if Instant::now() < deadline => FpResult::Match(f),
+            FpVerdict::Match(_) => FpResult::DeadlineExpired,
+            FpVerdict::NoMatch => FpResult::NoMatch,
+            FpVerdict::Timeout => FpResult::Timeout,
+            FpVerdict::Cancelled => FpResult::Skipped("cancelled".into()),
+            FpVerdict::Unavailable(e) => FpResult::Unavailable(e.to_string()),
+            FpVerdict::Error(e) => FpResult::Unavailable(e),
+        }
+    }
+
+    /// Run the fingerprint leg and translate its result into a final
+    /// decision, including the one-failure-per-attempt accounting.
+    async fn fingerprint_fallback(
+        &self,
+        uid: u32,
+        cfg: &Config,
+        deadline: Instant,
+        user: &str,
+    ) -> FpDecision {
+        // Drive the lock-screen HUD before touching the reader: the user
+        // must know the face leg is over and a finger is now expected.
+        // This is display-only state; the verdict is decided below.
+        // Print the handoff into the native prompt too. GNOME shows it on
+        // the HUD; sudo, polkit and non-GNOME lock screens get it here.
+        Self::emit_info(FINGERPRINT_FALLBACK_INFO);
+        self.emit(
+            ScanState::FingerprintFallback,
+            0.0,
+            FINGERPRINT_FALLBACK_INFO,
+        )
+        .await;
+        match self.fingerprint_leg(user, cfg, deadline).await {
+            FpResult::Match(f) => {
+                self.policy.lock().await.record_success(uid);
+                self.emit(ScanState::Matched, 1.0, "").await;
+                FpDecision::Decided(
+                    AuthOutcome {
+                        success: true,
+                        message: String::new(),
+                        unavailable: false,
+                    },
+                    "success",
+                    format!("fingerprint_match:{f}"),
+                )
+            }
+            FpResult::NoMatch => {
+                let locked = self.policy.lock().await.record_failure(
+                    uid,
+                    cfg.max_failures,
+                    Duration::from_secs(cfg.lockout_secs),
+                );
+                self.emit(ScanState::Rejected, 0.0, "").await;
+                FpDecision::Decided(
+                    AuthOutcome::deny(if locked {
+                        Verdict::LockedOut.user_message()
+                    } else {
+                        "Fingerprint not recognised"
+                    }),
+                    "failure",
+                    "fingerprint_no_match".into(),
+                )
+            }
+            FpResult::DeadlineExpired => FpDecision::Decided(
+                AuthOutcome::deny("Authentication timed out"),
+                "timeout",
+                "fingerprint_deadline_expired".into(),
+            ),
+            FpResult::Timeout => FpDecision::Decided(
+                AuthOutcome::unavailable("Fingerprint reader timed out"),
+                "unavailable",
+                "fingerprint_timeout".into(),
+            ),
+            FpResult::Unavailable(r) => FpDecision::Decided(
+                AuthOutcome::unavailable("Fingerprint reader unavailable"),
+                "unavailable",
+                format!("fingerprint_unavailable:{r}"),
+            ),
+            FpResult::Skipped(r) => FpDecision::Skipped(r),
+        }
     }
 }
 
@@ -565,6 +845,9 @@ mod tests {
             cfg: Arc::new(Mutex::new(cfg)),
             store,
             worker: Arc::new(Worker::new(sock)),
+            fprint: Arc::new(crate::fingerprint::Client::new(
+                crate::fingerprint::UnavailableBackend,
+            )),
             policy: Arc::new(Mutex::new(Policy::default())),
             audit,
             state_tx,
@@ -723,6 +1006,9 @@ mod tests {
             cfg: Arc::new(Mutex::new(cfg)),
             store,
             worker: Arc::new(Worker::new(sock)),
+            fprint: Arc::new(crate::fingerprint::Client::new(
+                crate::fingerprint::UnavailableBackend,
+            )),
             policy: Arc::new(Mutex::new(Policy::default())),
             audit,
             state_tx,
@@ -792,6 +1078,9 @@ mod tests {
             cfg: Arc::new(Mutex::new(cfg)),
             store,
             worker: Arc::new(Worker::new(sock)),
+            fprint: Arc::new(crate::fingerprint::Client::new(
+                crate::fingerprint::UnavailableBackend,
+            )),
             policy: Arc::new(Mutex::new(Policy::default())),
             audit,
             state_tx,
@@ -812,6 +1101,278 @@ mod tests {
         assert!(
             log.contains("liveness_deny:moire"),
             "audit must carry the veto detail: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- fingerprint orchestration (Stage 3) ------------------------
+    //
+    // These exercise the decision table, not fprintd itself: the mock
+    // Backend is the same seam the real client drives, so "the leg ran"
+    // and "the leg must NOT run" are asserted on its call transcript.
+
+    const FP_UID: u32 = 0;
+
+    fn fingerprint_engine(
+        sock: std::path::PathBuf,
+        dir: &std::path::Path,
+        backend: crate::fingerprint::mock::MockBackend,
+        cfg: Config,
+    ) -> (Arc<Engine>, crate::fingerprint::mock::MockBackend) {
+        let store = Arc::new(Store::open(&dir.join("store")).expect("open test store"));
+        let mut t = vec![0.0f32; 8];
+        t[0] = 1.0;
+        store
+            .save(
+                FP_UID,
+                &Identity {
+                    name: "test".into(),
+                    model_id: TEST_MODEL.into(),
+                    enabled: true,
+                    templates: vec![t],
+                    spectra: vec![crate::store::SPECTRUM_ANY],
+                },
+            )
+            .expect("save test identity");
+        let audit = Arc::new(Audit::new(&dir.join("audit.log")));
+        let (state_tx, mut state_rx) = mpsc::channel(64);
+        tokio::spawn(async move { while state_rx.recv().await.is_some() {} });
+        // Keep a clone so the test can read the transcript the ENGINE
+        // produced; the calls Arc is shared across clones.
+        let handle = backend.clone();
+        let fprint: Arc<dyn crate::fingerprint::DynFprint> =
+            Arc::new(crate::fingerprint::Client::new(backend));
+        let engine = Arc::new(Engine {
+            cfg: Arc::new(Mutex::new(cfg)),
+            store,
+            worker: Arc::new(Worker::new(sock)),
+            fprint,
+            policy: Arc::new(Mutex::new(Policy::default())),
+            audit,
+            state_tx,
+            scan_slots: Arc::new(Semaphore::new(2)),
+            auth_locks: Arc::new(Mutex::new(HashMap::new())),
+        });
+        (engine, handle)
+    }
+
+    fn fp_cfg() -> Config {
+        Config {
+            enabled: true,
+            strictness: Strictness::Off,
+            tau: 0.9,
+            max_failures: 5,
+            lockout_secs: 60,
+            allowed_services: vec!["sudo".into()],
+            fingerprint: true,
+            fingers: vec!["right-index-finger".into()],
+            ..Config::default()
+        }
+    }
+
+    /// 1. Face mismatch, then a fingerprint match inside the budget:
+    /// the attempt succeeds and records success, not a failure.
+    #[tokio::test]
+    async fn face_mismatch_then_fingerprint_match_succeeds() {
+        let dir = test_dir("fp-sequential");
+        let sock = dir.join("vision.sock");
+        spawn_denying_worker(sock.clone(), StdDuration::from_millis(10)).await;
+        let backend = crate::fingerprint::mock::MockBackend {
+            statuses: vec![Some((crate::fingerprint::V_MATCH, true))],
+            ..Default::default()
+        };
+        let (engine, fp) = fingerprint_engine(sock, &dir, backend, fp_cfg());
+
+        let out = engine.authenticate(FP_UID, "sudo").await;
+        assert!(out.success, "fingerprint match must rescue a face mismatch");
+        assert_eq!(
+            engine.policy.lock().await.failures(FP_UID),
+            0,
+            "a successful attempt must not leave a failure behind"
+        );
+        let calls = fp.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "claim(/net/reactivated/Fprint/Device/0,root)"),
+            "fingerprint device must be claimed: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c.starts_with("verify_start")),
+            "fingerprint leg must run: {calls:?}"
+        );
+        let log = std::fs::read_to_string(dir.join("audit.log")).expect("audit written");
+        assert!(
+            log.contains("fingerprint_match:right-index-finger"),
+            "audit must name the winning modality: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2. A liveness veto is a hard stop: the fingerprint leg must never
+    /// run, even though the face itself matched perfectly.
+    #[tokio::test]
+    async fn liveness_veto_never_runs_the_fingerprint_leg() {
+        let dir = test_dir("fp-veto");
+        let sock = dir.join("vision.sock");
+        spawn_vetoed_match_worker(sock.clone()).await;
+        let backend = crate::fingerprint::mock::MockBackend {
+            statuses: vec![Some((crate::fingerprint::V_MATCH, true))],
+            ..Default::default()
+        };
+        let mut cfg = fp_cfg();
+        cfg.strictness = Strictness::Light;
+        cfg.vote_k = 1;
+        cfg.vote_n = 1;
+        let (engine, fp) = fingerprint_engine(sock, &dir, backend, cfg);
+
+        let out = engine.authenticate(FP_UID, "sudo").await;
+        assert!(!out.success, "a vetoed match must never authenticate");
+        assert!(!out.unavailable, "a judged face is a denial, not unavail");
+        assert_eq!(engine.policy.lock().await.failures(FP_UID), 1);
+        assert!(
+            fp.calls().is_empty(),
+            "fingerprint must not be touched after a liveness veto: {:?}",
+            fp.calls()
+        );
+        let log = std::fs::read_to_string(dir.join("audit.log")).expect("audit written");
+        assert!(log.contains("liveness_deny:moire"), "{log}");
+        assert!(
+            !log.contains("fingerprint_"),
+            "no fingerprint outcome may be logged after a veto: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 3. A fingerprint match that lands after the overall PAM deadline
+    /// must not unlock. The leg's window is the remaining budget, so a
+    /// slow match surfaces as a timeout -- fail closed either way.
+    #[tokio::test]
+    async fn late_fingerprint_match_is_rejected() {
+        let dir = test_dir("fp-late");
+        let sock = dir.join("vision.sock");
+        spawn_denying_worker(sock.clone(), StdDuration::from_millis(10)).await;
+        let backend = crate::fingerprint::mock::MockBackend {
+            statuses: vec![Some((crate::fingerprint::V_MATCH, true))],
+            status_delay: StdDuration::from_millis(300),
+            ..Default::default()
+        };
+        let (engine, _fp) = fingerprint_engine(sock, &dir, backend, fp_cfg());
+
+        let deadline = Instant::now() + StdDuration::from_millis(120);
+        let out = engine
+            .authenticate_with_budget(FP_UID, "sudo", deadline)
+            .await;
+        assert!(
+            !out.success,
+            "a match after the PAM deadline must never unlock"
+        );
+        let log = std::fs::read_to_string(dir.join("audit.log")).expect("audit written");
+        assert!(
+            log.contains("fingerprint_timeout") || log.contains("fingerprint_deadline_expired"),
+            "audit must show the deadline outcome: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 4. No fingerprint hardware: the leg is skipped without claiming
+    /// anything and the face result stands (here, a plain denial).
+    #[tokio::test]
+    async fn no_fingerprint_device_falls_back_to_face_result() {
+        let dir = test_dir("fp-nodevice");
+        let sock = dir.join("vision.sock");
+        spawn_denying_worker(sock.clone(), StdDuration::from_millis(10)).await;
+        let backend = crate::fingerprint::mock::MockBackend {
+            devices: Ok(Vec::new()),
+            ..Default::default()
+        };
+        let (engine, fp) = fingerprint_engine(sock, &dir, backend, fp_cfg());
+
+        let out = engine.authenticate(FP_UID, "sudo").await;
+        assert!(!out.success);
+        assert!(
+            !out.unavailable,
+            "a face mismatch stays a denial when no reader exists"
+        );
+        let calls = fp.calls();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("claim")),
+            "must not claim with no device: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.starts_with("verify_start")),
+            "must not verify with no device: {calls:?}"
+        );
+        let log = std::fs::read_to_string(dir.join("audit.log")).expect("audit written");
+        assert!(
+            log.contains("fingerprint_skipped:no_device"),
+            "audit must record the graceful skip: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The face -> fingerprint handoff must reach a terminal or non-GNOME
+    /// lock screen through pam_info, not just the GNOME HUD signal.
+    #[tokio::test]
+    async fn fallback_sends_the_pam_stage_line() {
+        assert_eq!(FACE_SCANNING_INFO, "Scanning face… (or enter password)");
+        let dir = test_dir("fp-infostage");
+        let sock = dir.join("vision.sock");
+        spawn_denying_worker(sock.clone(), StdDuration::from_millis(10)).await;
+        let backend = crate::fingerprint::mock::MockBackend {
+            devices: Ok(Vec::new()),
+            ..Default::default()
+        };
+        let (engine, _fp) = fingerprint_engine(sock, &dir, backend, fp_cfg());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        INFO_TX
+            .scope(tx, async {
+                let _ = engine.authenticate(FP_UID, "sudo").await;
+            })
+            .await;
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            "Place finger on reader (or enter password)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 5. Reader busy (another client holds the claim): fail closed to
+    /// the password, never to a match, and never start a verify.
+    #[tokio::test]
+    async fn busy_fingerprint_device_falls_back_to_password() {
+        let dir = test_dir("fp-busy");
+        let sock = dir.join("vision.sock");
+        spawn_denying_worker(sock.clone(), StdDuration::from_millis(10)).await;
+        let backend = crate::fingerprint::mock::MockBackend {
+            claim: Err(FprintError::AlreadyInUse),
+            statuses: vec![Some((crate::fingerprint::V_MATCH, true))],
+            ..Default::default()
+        };
+        let (engine, fp) = fingerprint_engine(sock, &dir, backend, fp_cfg());
+
+        let out = engine.authenticate(FP_UID, "sudo").await;
+        assert!(!out.success);
+        assert!(
+            out.unavailable,
+            "device busy must fall through to password, not deny"
+        );
+        assert_eq!(out.message, "Fingerprint reader unavailable");
+        let calls = fp.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "claim(/net/reactivated/Fprint/Device/0,root)"),
+            "claim was attempted: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.starts_with("verify_start")),
+            "a failed claim must never reach verify: {calls:?}"
+        );
+        let log = std::fs::read_to_string(dir.join("audit.log")).expect("audit written");
+        assert!(
+            log.contains("fingerprint_unavailable"),
+            "audit must record the infrastructure failure: {log}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -73,6 +73,36 @@ export default class FaceIdExtension extends Extension {
         Main.uiGroup?.set_child_above_sibling?.(this._pill, null);
     }
 
+    // Auth-stage HUD transition. The pill draws its glyph on a canvas
+    // (faceGlyph.js) rather than exposing a St.Icon with `icon_name`, so
+    // the four stages are mapped onto the pill's existing public API and
+    // status label. Display-only: this never makes an auth decision.
+    _updateAuthStage(stage) {
+        if (!this._pill)
+            return;
+        switch (stage) {
+        case 'face_scanning':
+            this._pill.startScanning(null);
+            break;
+        case 'fprint_fallback':
+            // Keep the scan animation running but tell the user *why*:
+            // the face leg finished without a match and the reader is up.
+            // setStageText updates the label in place; startScanning would
+            // reset() the pill and flash a fresh card mid-handoff.
+            this._pill.setStageText(
+                'Place finger on reader (or enter password)');
+            break;
+        case 'verified':
+            this._pill.showMatched(null);
+            break;
+        case 'password_fallback':
+            this._pill.showRejected('Enter password');
+            break;
+        default:
+            this._pill.reset();
+        }
+    }
+
     _onState(state, progress, reason) {
         try { log(`faceid@nim: ScanState ${state} ${progress} ${(reason || '').slice(0, 24)} visible=${this._pill?.visible} state=${this._pill?._state}`); } catch (e) {}
         if (!this._pill)
@@ -86,6 +116,16 @@ export default class FaceIdExtension extends Extension {
         this._lastTerminal = f.last;
         if (!f.show)
             return;
+
+        // Stage aliases emitted by an updated daemon (or a PAM info
+        // bridge) route through the same transition helper as the legacy
+        // ScanState names below. Unknown stages are ignored here rather
+        // than resetting a live pill.
+        if (['face_scanning', 'fprint_fallback', 'verified',
+             'password_fallback'].includes(state)) {
+            this._updateAuthStage(state);
+            return;
+        }
 
         switch (state) {
         case 'waking':

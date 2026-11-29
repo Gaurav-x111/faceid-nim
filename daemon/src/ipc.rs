@@ -2,14 +2,15 @@
 //!
 //! Line protocol, so the PAM module in C stays tiny:
 //!   client -> {"op":"auth","user":"zang","service":"sudo"}
-//!   daemon -> {"kind":"info","text":"Looking for your face"}
+//!   daemon -> {"kind":"info","text":"Scanning face… (or enter password)"}
+//!   daemon -> {"kind":"info","text":"Place finger on reader (or enter password)"}
 //!   daemon -> {"kind":"ok"} | {"kind":"denied","text":...} | {"kind":"unavail","text":...}
 //!
 //! Two things make this safe to expose to an unprivileged caller:
 //! SO_PEERCRED tells us who is really on the other end, and the
 //! username is resolved to a uid here rather than trusted as sent.
 
-use crate::session::Engine;
+use crate::session::{Engine, FACE_SCANNING_INFO, INFO_TX};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -19,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{unix::OwnedReadHalf, UnixListener, UnixStream};
+use tokio::sync::mpsc;
 
 const MAX_LINE: usize = 8 * 1024;
 const MAX_CONNECTIONS: usize = 64;
@@ -37,6 +39,11 @@ struct Request {
     user: String,
     #[serde(default)]
     service: String,
+    /// The PAM module's overall budget. The daemon turns it into one
+    /// absolute deadline shared by the face and fingerprint legs. Older
+    /// clients omit it; `DEFAULT_AUTH_BUDGET` then applies.
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -202,8 +209,45 @@ async fn handle(stream: UnixStream, engine: Arc<Engine>, in_use: usize) -> Resul
     } else {
         &req.service
     };
-    reply(&mut wr, "info", "Looking for your face").await?;
-    let out = engine.authenticate(target_uid, service).await;
+    reply(&mut wr, "info", FACE_SCANNING_INFO).await?;
+    // One absolute deadline for the whole attempt. Clamp a client-sent
+    // budget to the same envelope the PAM module enforces (500 ms ..
+    // 60 s) so a malicious caller cannot pin a scan slot for hours.
+    // Older clients omit the field; the default budget then applies.
+    let auth = async {
+        match req.timeout_ms {
+            Some(ms) => {
+                let budget = Duration::from_millis(ms)
+                    .clamp(Duration::from_millis(500), Duration::from_secs(60));
+                engine
+                    .authenticate_with_budget(target_uid, service, Instant::now() + budget)
+                    .await
+            }
+            None => engine.authenticate(target_uid, service).await,
+        }
+    };
+    // Stage lines (currently the face -> fingerprint handoff) are written
+    // to this socket while the scan runs, so a terminal or non-GNOME lock
+    // screen sees the same transitions as the GNOME HUD. The task-local
+    // scope keeps overlapping auth attempts from crossing streams.
+    let (info_tx, mut info_rx) = mpsc::unbounded_channel::<String>();
+    tokio::pin!(auth);
+    let out = INFO_TX
+        .scope(info_tx, async {
+            let mut info_open = true;
+            loop {
+                tokio::select! {
+                    maybe = info_rx.recv(), if info_open => match maybe {
+                        Some(text) => {
+                            let _ = reply(&mut wr, "info", &text).await;
+                        }
+                        None => info_open = false,
+                    },
+                    out = &mut auth => break out,
+                }
+            }
+        })
+        .await;
     if out.success {
         reply(&mut wr, "ok", "").await?;
     } else if out.unavailable {
@@ -255,6 +299,9 @@ mod tests {
             cfg: Arc::new(Mutex::new(Config::default())),
             store: Arc::new(Store::open(&dir.join("store")).unwrap()),
             worker: Arc::new(Worker::new(dir.join("no-worker.sock"))),
+            fprint: Arc::new(crate::fingerprint::Client::new(
+                crate::fingerprint::UnavailableBackend,
+            )),
             policy: Arc::new(Mutex::new(Policy::default())),
             audit: Arc::new(Audit::new(&dir.join("audit.log"))),
             state_tx,
@@ -315,6 +362,9 @@ mod tests {
             cfg: Arc::new(Mutex::new(Config::default())),
             store: Arc::new(Store::open(&dir.join("store")).unwrap()),
             worker: Arc::new(Worker::new(dir.join("no-worker.sock"))),
+            fprint: Arc::new(crate::fingerprint::Client::new(
+                crate::fingerprint::UnavailableBackend,
+            )),
             policy: Arc::new(Mutex::new(Policy::default())),
             audit: Arc::new(Audit::new(&dir.join("audit.log"))),
             state_tx,

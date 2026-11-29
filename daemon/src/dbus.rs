@@ -611,7 +611,7 @@ impl Daemon1 {
     ) -> zbus::fdo::Result<()> {
         let mut incoming: Config = serde_json::from_str(&json)
             .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
-        incoming.validate();
+        incoming.validate().map_err(zbus::fdo::Error::InvalidArgs)?;
         // H3/O1/O5: two-tier authorization. Cosmetic changes go through
         // ACTION_SETTINGS (auth_self); any change to a protected key
         // (enabled, tau, strictness, votes, allowed services, lockout
@@ -668,13 +668,17 @@ impl Daemon1 {
 
     async fn diagnostics(&self) -> zbus::fdo::Result<String> {
         let cfg = self.cfg.lock().await.clone();
-        let worker_up = self.engine.worker.ping().await;
+        // One probe, because a transient worker is started per call.
         // Only positive evidence counts: the worker resolves and verifies
         // the detector + recognizer before it binds its socket, so a
         // capabilities reply proves the models are in place. No reply
         // means "not known ready", never an optimistic guess.
-        let caps = self.engine.worker.capabilities().await.ok();
+        let (worker_up, caps) = self.engine.worker.probe().await;
         let models_ready = caps.is_some();
+        // Fingerprint is a diagnostic surface, not a decision input:
+        // "reader absent" and "fprintd down" both report false, which is
+        // exactly what the settings page must show.
+        let fp_reader = self.engine.fprint.reader_present().await;
         let mut out = serde_json::json!({
             "enabled": cfg.enabled,
             "worker_reachable": worker_up,
@@ -716,6 +720,12 @@ impl Daemon1 {
                 "ir_device": c.ir,
             });
         }
+        out["fingerprint"] = serde_json::json!({
+            "enabled": cfg.fingerprint,
+            "reader": fp_reader,
+            "window_ms": cfg.fingerprint_after_face_ms,
+            "fingers": cfg.fingers,
+        });
         Ok(out.to_string())
     }
 

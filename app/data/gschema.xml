@@ -106,5 +106,35 @@
       </description>
     </key>
 
+    <key name="fingerprint" type="b">
+      <default>false</default>
+      <summary>Use fingerprint after a face miss</summary>
+      <description>
+        Optional fprintd fallback: after a judged face mismatch (never
+        after a liveness veto) the reader gets one chance inside what is
+        left of the PAM budget. Off by default; the password still works
+        whenever the reader is absent or busy.
+      </description>
+    </key>
+
+    <key name="fingerprint-after-face-ms" type="i">
+      <default>5000</default>
+      <range min="1000" max="10000"/>
+      <summary>Fingerprint window in milliseconds</summary>
+      <description>
+        Upper bound for the finger leg. It is always capped by the
+        remaining PAM deadline, so it can never extend the attempt.
+      </description>
+    </key>
+
+    <key name="fingers" type="as">
+      <default>[]</default>
+      <summary>Fingers allowed to verify</summary>
+      <description>
+        Empty means "any finger the reader knows". Non-empty entries must
+        be fprintd finger names; the daemon rejects anything else.
+      </description>
+    </key>
+
   </schema>
 </schemalist>
