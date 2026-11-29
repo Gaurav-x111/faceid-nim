@@ -103,8 +103,8 @@ def test_liveness_health_reports_missing_antispoof():
     out = Window._liveness_health(
         {"liveness": {"landmarks_ok": True, "antispoof": False}})
     assert out["ok"] is False
-    assert "ML anti-spoof" in out["detail"]
-    assert "NOT" in out["detail"] and "running" in out["detail"]
+    assert "Face unlock works normally" in out["detail"]
+    assert "ML model stays off" in out["detail"]
     healthy = Window._liveness_health(
         {"liveness": {"landmarks_ok": True, "antispoof": True}})
     assert healthy["ok"] is True
