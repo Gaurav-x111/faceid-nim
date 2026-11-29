@@ -25,10 +25,7 @@ never sees biometric data.
 
 ## Demo
 
-[![▶ Play the demo + setup video on YouTube](https://img.youtube.com/vi/Q23h0znq0v8/maxresdefault.jpg)](https://youtu.be/Q23h0znq0v8)
 
-Click the thumbnail to play the demo + setup video on YouTube:
-https://youtu.be/Q23h0znq0v8
 
 A real `sudo` unlock: the iPhone video plays once on the Dynamic-Island
 pill, holds its last frame while the scan finishes, then resolves to
@@ -38,7 +35,13 @@ pill, holds its last frame while the scan finishes, then resolves to
 
 | Identities | Security | Diagnostics |
 |---|---|---|
-| ![enrolled identity and Test-a-scan row](docs/demo/identities.png) | ![honest limitations](docs/demo/Security.png) | ![copyable commands](docs/demo/diagnostics.png) |
+| ![identities](docs/demo/identities.png) | ![security](docs/demo/Security.png) | ![daignostics](docs/demo/diagnostics.png) |
+
+
+## setup 
+[![Play the FaceID@NIM demo and setup video on YouTube](https://img.youtube.com/vi/Q23h0znq0v8/hqdefault.jpg)](https://youtu.be/Q23h0znq0v8)
+
+[▶ Watch the demo + setup video on YouTube](https://youtu.be/Q23h0znq0v8)
 
 ## Before you download the `.deb` (prerequisites)
 
