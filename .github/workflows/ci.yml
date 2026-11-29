@@ -30,8 +30,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
+      - run: sudo apt-get update && sudo apt-get install -y python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
       - run: pip install -e './vision[dev]'
-      - run: PYTHONPATH=vision:app pytest -q vision/tests app/tests eval/tests
+      - run: PYTHONPATH=/usr/lib/python3/dist-packages:vision:app pytest -q vision/tests app/tests eval/tests
 
   # The one CI job that would have caught the class of bug that shipped a
   # worker whose build_engine could not run: a syntax error in a module
