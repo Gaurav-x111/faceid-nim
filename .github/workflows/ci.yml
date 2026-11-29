@@ -220,4 +220,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: faceid-nim-${{ matrix.arch }}
-          path: ../faceid-nim_*.deb
+          path: dist/faceid-nim_*.deb
