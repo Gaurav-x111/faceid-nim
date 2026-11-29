@@ -16,6 +16,34 @@ MANIFEST="${FACEID_MANIFEST:-/usr/share/faceid-nim/models/manifest.toml}"
 MODEL_DIR="${FACEID_MODEL_DIR:-/var/lib/faceid-nim/models}"
 FORCE=0
 
+# H7: a root-run downloader must not obey arbitrary environment
+# overrides or contact arbitrary hosts. When euid is 0, the manifest
+# must live under the packaged/system tree and the model dir under the
+# state tree; anything else aborts instead of downloading as root.
+if [ "$(id -u)" -eq 0 ]; then
+    case "$MANIFEST" in
+        /usr/share/faceid-nim/*|/etc/faceid-nim/*) ;;
+        *) echo "fetch-models: refusing root run with manifest outside /usr/share/faceid-nim or /etc/faceid-nim: $MANIFEST" >&2; exit 1 ;;
+    esac
+    case "$MODEL_DIR" in
+        /var/lib/faceid-nim/*|/var/lib/faceid-nim) ;;
+        *) echo "fetch-models: refusing root run with model dir outside /var/lib/faceid-nim: $MODEL_DIR" >&2; exit 1 ;;
+    esac
+fi
+
+# H7: permitted download hosts. Models come from these publishers only;
+# a manifest pointing anywhere else is refused before any network
+# access. Compare case-insensitively on the URL host.
+host_allowed() {
+    host="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+    case "$host" in
+        github.com|raw.githubusercontent.com|objects.githubusercontent.com|\
+huggingface.co|cdn-lfs.huggingface.co|storage.googleapis.com)
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 usage() {
     cat <<USAGE
 Usage: fetch-models [--manifest PATH] [--model-dir PATH] [--force]
@@ -68,15 +96,13 @@ PARSED="$(awk '
 [ -n "$PARSED" ] || { echo "fetch-models: no [model.*] entries in $MANIFEST" >&2; exit 1; }
 
 rc=0
-echo "$PARSED" | while IFS="$(printf '\t')" read -r name file url sha; do
+while IFS="$(printf '\t')" read -r name file url sha; do
     [ -n "$file" ] || { echo "  $name: no file= in manifest" >&2; rc=1; continue; }
     dest="$MODEL_DIR/$file"
 
     case "$sha" in
         ""|REPLACE_ME*|*[!0-9a-fA-F]*)
-            echo "  $name: manifest has no real SHA-256 yet ($sha)" >&2
-            echo "         refusing to fetch an unpinned model." >&2
-            rc=1
+            echo "  $name: unpinned (optional); not fetching until a SHA-256 is set"
             continue
             ;;
     esac
@@ -92,9 +118,18 @@ echo "$PARSED" | while IFS="$(printf '\t')" read -r name file url sha; do
 
     [ -n "$url" ] || { echo "  $name: no url= in manifest" >&2; rc=1; continue; }
 
+    # H7: https only, allowlisted host only — before any download.
+    case "$url" in
+        https://*) ;;
+        *) echo "  $name: refusing non-https url" >&2; rc=1; continue ;;
+    esac
+    _host="$(printf '%s' "$url" | sed -e 's|^https://||' -e 's|/.*$||' -e 's|:.*$||')"
+    if ! host_allowed "$_host"; then
+        echo "  $name: refusing download from non-allowlisted host: $_host" >&2
+        rc=1; continue
+    fi
+
     tmp="$(mktemp "$MODEL_DIR/.$file.XXXXXX")"
-    # Any exit from here on removes the temp file, so a killed or
-    # failed download never leaves something loadable behind.
     trap 'rm -f "$tmp"' EXIT INT TERM
 
     echo "  $name: downloading $url"
@@ -114,18 +149,18 @@ echo "$PARSED" | while IFS="$(printf '\t')" read -r name file url sha; do
     fi
 
     chmod 0644 "$tmp"
-    mv -f "$tmp" "$dest"          # atomic within the same filesystem
+    mv -f "$tmp" "$dest"
     trap - EXIT INT TERM
     echo "  $name: verified -> $dest"
-done
+done <<EOF
+$PARSED
+EOF
 
 if [ "$rc" -ne 0 ]; then
     echo "fetch-models: one or more models could not be fetched" >&2
 fi
-# Re-check the whole set rather than trusting the subshell's rc, which
-# a pipeline would swallow.
 if [ -x /usr/libexec/faceid-nim/verify-models ]; then
-    /usr/libexec/faceid-nim/verify-models --quiet
-else
-    exit "$rc"
+    /usr/libexec/faceid-nim/verify-models --quiet \
+        --manifest "$MANIFEST" --model-dir "$MODEL_DIR" || rc=1
 fi
+exit "$rc"

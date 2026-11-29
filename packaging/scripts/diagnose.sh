@@ -142,7 +142,46 @@ else
 fi
 echo
 
-# 8. Config file
+# 8. Session (Wayland/X11) + GDM note
+echo "Session:"
+echo "  XDG_SESSION_TYPE=${XDG_SESSION_TYPE:-unknown} XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-unknown}"
+if [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]]; then
+    echo "  Wayland: lock-screen island needs one logout/login after install."
+fi
+# GDM greeter itself cannot show the island; GDM *password* stacks work
+# via common-auth once enabled in the app. Direct gdm-password edit is
+# unsupported -- common-auth is the only supported path.
+if grep -q "pam_faceid.so" /etc/pam.d/gdm-password 2>/dev/null; then
+    echo "  gdm-password has a DIRECT pam_faceid.so line (unsupported; use common-auth)"
+fi
+echo
+
+# 9. IR emitter
+echo "IR emitter:"
+if command -v linux-enable-ir-emitter &>/dev/null; then
+    echo "  linux-enable-ir-emitter: present (third-party; driving the LEDs stays vendor-specific)"
+else
+    # No install hint on purpose: the tool is not packaged for Ubuntu.
+    echo "  linux-enable-ir-emitter: absent (not in Ubuntu apt; passive IR only)"
+    echo "  see: sudo faceid-nim ir-emitter --probe"
+fi
+if command -v v4l2-ctl &>/dev/null; then
+    # IR == mono formats and NO colour formats. GREY alone is not
+    # evidence: a v4l2loopback node enumerates everything including GREY.
+    for dev in /dev/video*; do
+        if [[ -c "$dev" ]]; then
+            fmts="$(v4l2-ctl -d "$dev" --list-formats-ext 2>/dev/null || true)"
+            if [[ -n "$fmts" ]] \
+                && grep -Eq "'(GREY|Y8 |Y1[0246]|Y8I|Y1[0246]I|Z1[46])'" <<<"$fmts" \
+                && ! grep -Eq "'(MJPG|JPEG|YUYV|YV12|NV1[12]|BGR.?|RGB.?|H264|VP[89])'" <<<"$fmts"; then
+                echo "  $dev: mono-only (likely a real IR sensor)"
+            fi
+        fi
+    done
+fi
+echo
+
+# 10. Config file
 echo "Daemon config (/etc/faceid-nim/config.toml):"
 if [[ -f /etc/faceid-nim/config.toml ]]; then
     cat /etc/faceid-nim/config.toml
@@ -151,7 +190,7 @@ else
 fi
 echo
 
-# 9. Recent logs
+# 11. Recent logs
 echo "Recent daemon logs (last 10):"
 journalctl -u faceid-nimd -n 10 --no-pager 2>/dev/null || echo "  No logs"
 echo

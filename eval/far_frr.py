@@ -19,9 +19,13 @@ Two things this script refuses to pretend:
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from stats import rate_report  # noqa: E402
 
 
 def load(npz: Path):
@@ -55,14 +59,11 @@ def eer(genuine: np.ndarray, impostor: np.ndarray) -> tuple[float, float]:
 
 
 def tau_for_far(impostor: np.ndarray, target: float) -> float:
-    """Smallest threshold whose measured FAR is <= target.
-
-    If you have fewer than 1/target impostor scores you cannot measure
-    this; the script says so instead of quoting a fake number.
-    """
-    if impostor.size == 0:
+    if impostor.size == 0 or not 0.0 < target <= 1.0:
         return float("nan")
-    return float(np.quantile(impostor, 1.0 - target))
+    ordered = np.sort(impostor)
+    index = max(0, int(np.ceil((1.0 - target) * ordered.size)) - 1)
+    return float(np.nextafter(ordered[index], np.inf))
 
 
 def voting_far(impostor_by_group: dict[str, np.ndarray], tau: float,
@@ -146,8 +147,13 @@ def main() -> int:
                 f"extrapolation, not a measurement.")
         tau = tau_for_far(impostor, args.target_far)
         out(f"\ntau for target FAR {args.target_far:g}: **{tau:.4f}**")
-        out(f"  per-frame  FAR {far_at(impostor, tau)*100:.4f}%   "
-            f"FRR {frr_at(genuine, tau)*100:.2f}%")
+        # Honest rates with 95% Wilson CIs (finding 1E-2): below 30
+        # scores each, rate_report refuses instead of printing a
+        # percentage from a handful of frames.
+        k_far = int((impostor >= tau).sum())
+        k_frr = int((genuine < tau).sum())
+        out(f"  per-frame  FAR {rate_report(k_far, impostor.size)}   "
+            f"FRR {rate_report(k_frr, genuine.size)}")
         vf = voting_far(imp_by_group, tau, args.k, args.n)
         out(f"  {args.k}-of-{args.n} attempt FAR {vf*100:.4f}% "
             f"(resampled within impostor clips)")

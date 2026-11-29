@@ -1,0 +1,6 @@
+# Repo-wide pytest defaults: bare `pytest` from the repo root works
+# without hand-set PYTHONPATH. Still overridden by each app's own
+# config when you cd into vision/ (its pyproject.toml wins there).
+[tool.pytest.ini_options]
+pythonpath = ["vision", "app"]
+testpaths = ["vision/tests", "app/tests", "eval/tests"]

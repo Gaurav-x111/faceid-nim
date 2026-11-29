@@ -1,0 +1,140 @@
+/* Face ID Dynamic-Island notch. `color` on the HUD is inherited by the
+ * glyph's theme node, so the ok / fail tint is purely a stylesheet
+ * change; the HUD itself is a transparent centred container.
+ *
+ * Motion tokens (spec §18). St's CSS engine cannot evaluate custom
+ * properties, so the single source of truth is pill.js -- durations,
+ * easings and the timeline live there and these comments only reference
+ * them:
+ *   --min-scan          1500ms minimum believable scanning before match
+ *   --success-ring      1100ms crest resolves + collapses, check draws
+ *   --card-in           1900ms success card drops below the island
+ *   --complete          3400ms HUD settles and fades
+ *   --fail-card         1400ms failure card starts to drop in
+ * Change them in pill.js; this file stays colour-only. */
+
+/* The Dynamic-Island notch: a black capsule pinned to the monitor top
+ * edge, horizontally centred. `color` is inherited by the glyph's theme
+ * node, so the ok / fail tint is still purely a stylesheet change. */
+.faceid-pill {
+    color: #a5d8ff;
+    background-color: rgba(6, 8, 13, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 26px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.faceid-pill.faceid-ok {
+    color: #6de18d;
+}
+
+.faceid-pill.faceid-fail {
+    color: #ff6b6b;
+}
+
+.faceid-glyph {
+    color: #a5d8ff;
+}
+
+/* Status line floating just under the scanner. */
+.faceid-status {
+    color: rgba(240, 246, 255, 0.78);
+    font-size: 13px;
+    font-weight: 500;
+    text-align: center;
+}
+
+/* Opening animation section: the app-logo splash shown at scan start,
+ * centred inside the scan square. */
+.faceid-pill .faceid-logo {
+    background-size: 36px 36px;
+    background-repeat: no-repeat;
+    background-position: center;
+    opacity: 1;
+}
+
+/* ---- success card ---------------------------------------------------
+ * A compact floating card (NOT an oval / Dynamic-Island clone) that
+ * drops in from the monitor top only after a successful scan. */
+.faceid-success-card {
+    background-color: rgba(17, 19, 23, 0.96);
+    background-filter: blur(24px) saturate(180%);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 20px;
+    padding: 13px 17px;
+    box-shadow: 0 16px 50px rgba(0, 0, 0, 0.50);
+}
+
+.faceid-card-icon {
+    border-radius: 50%;
+    background: rgba(48, 209, 88, 0.10);
+    border: 1px solid rgba(48, 209, 88, 0.22);
+    color: #30d158;
+    margin-right: 11px;
+}
+
+.faceid-card-check {
+    font-size: 17px;
+    font-weight: 700;
+    color: #30d158;
+    text-align: center;
+}
+
+.faceid-card-title {
+    font-size: 13px;
+    font-weight: 650;
+    color: rgba(240, 246, 255, 0.96);
+}
+
+.faceid-card-sub {
+    font-size: 11px;
+    font-weight: 400;
+    color: rgba(240, 246, 255, 0.55);
+}
+
+.faceid-card-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: #ffffff;
+}
+
+/* ---- failure card --------------------------------------------------- */
+.faceid-failure-card {
+    background-color: rgba(24, 16, 17, 0.96);
+    background-filter: blur(24px) saturate(180%);
+    border: 1px solid rgba(255, 69, 58, 0.18);
+    border-radius: 18px;
+    padding: 12px 16px;
+    box-shadow: 0 16px 50px rgba(0, 0, 0, 0.48);
+}
+
+.faceid-fail-icon {
+    border-radius: 50%;
+    background: rgba(255, 69, 58, 0.12);
+    margin-right: 10px;
+}
+
+.faceid-fail-glyph {
+    color: #ff453a;
+    font-size: 19px;
+    font-weight: 700;
+    text-align: center;
+}
+
+.faceid-fail-title {
+    font-size: 12px;
+    font-weight: 650;
+    color: rgba(255, 235, 235, 0.96);
+}
+
+.faceid-fail-sub {
+    font-size: 10px;
+    font-weight: 400;
+    color: rgba(255, 255, 255, 0.48);
+}
+
+/* The HUD pops out of the dark, tinted lock screen. */
+.lockscreen.faceid-pill,
+.login.faceid-pill {
+    color: #a5d8ff;
+}

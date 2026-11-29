@@ -14,13 +14,16 @@ Adwaita has no widget for: the hero card, the status dots and the
 rounded camera preview frame.
 
 Pages:
-  Overview    -- hero on/off card + enrolled faces + enroll / test
-  Settings    -- strictness with a live explanation banner, camera
-                 source, scan timeout, attention
-  Opening     -- pick the lock-screen opening animation, make your own,
-                 install community packages, share yours on GitHub
-  Security    -- the honest limitations, plus delete-everything
-  Diagnostics -- daemon state + copyable CLI commands
+   Overview    -- hero on/off card + status summaries + links out
+   Identities  -- enrolled faces + enroll / test
+   Cameras     -- detected cameras + rescan
+   Security    -- the honest limitations, plus delete-everything
+   Settings    -- strictness, camera source, scan timeout, attention,
+                   plus Appearance & Animation (selection + live test scan)
+   Diagnostics -- daemon state + copyable CLI commands
+   (The former top-level "Opening" page was migrated into
+   Settings → Appearance & Animation; persisted openings.json values,
+   animation ids and the glance→iphone migration are unchanged.)
 """
 from __future__ import annotations
 
@@ -29,6 +32,7 @@ import logging.handlers
 import math
 import os
 import re
+import shlex
 import sys
 from threading import Thread
 
@@ -45,18 +49,128 @@ from .onboarding import OnboardingWindow  # noqa: E402
 
 APP_ID = "org.faceidnim.App"
 
+GITHUB_URL = "https://github.com/Gaurav-x111/faceid-nim"
+GITHUB_TOOLTIP = "View source code, releases, and development updates."
+GITHUB_ICON_FILE = "github-symbolic.svg"
+GITHUB_ICON_FALLBACK = "web-browser-symbolic"
+
+
+def github_icon_path() -> str:
+    """Local bundled GitHub mark, or '' when not found.
+
+    Primary location is beside this module
+    (Path(__file__).with_name(...)); the repo data dir and the
+    installed layout (/usr/share/faceid-nim/..., which ships the whole
+    faceid_app directory) are fallbacks. File-existence only — no
+    network, no theme probing (unreliable without a display)."""
+    from pathlib import Path
+
+    here = Path(__file__).with_name(GITHUB_ICON_FILE)
+    candidates = [
+        str(here),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "..", "data", GITHUB_ICON_FILE),
+        "/usr/share/faceid-nim/app/faceid_app/" + GITHUB_ICON_FILE,
+    ]
+    for c in candidates:
+        try:
+            if c and os.path.isfile(c):
+                return os.path.normpath(c)
+        except Exception:
+            continue
+    return ""
+
+
+def github_image(size: int = 16) -> Gtk.Image:
+    """Sidebar GitHub mark: bundled SVG when shipped, otherwise the
+    system web-browser icon. Text label + tooltip are always kept,
+    so meaning never depends on the artwork alone. Note: SVG support
+    varies with how GTK loads images — if new_from_file() ever fails
+    to render, this falls back to the theme icon instead of showing
+    nothing."""
+    path = github_icon_path()
+    try:
+        if path:
+            img = Gtk.Image.new_from_file(path)
+            img.set_pixel_size(size)
+            return img
+    except Exception:
+        pass
+    return Gtk.Image(icon_name=GITHUB_ICON_FALLBACK, pixel_size=size)
+
+# Simulated appearance previews were removed 2026-10-12: canned
+# scanning/recognized/denied visuals drifted from what the lock pill
+# actually plays, so the Appearance page offers a real TestScan instead.
+
+# Human-readable scan-face labels <-> stored values. The stored values
+# (iphone/apple/arena/classic) are persisted in openings.json and read
+# by the shell extension; the UI labels must never leak into storage or
+# logs. "iphone" and "apple" render the same iPhone-style face.
+SCAN_FACE_VALUES = ["iphone", "apple", "arena", "classic"]
+SCAN_FACE_LABELS = ["iPhone (default)", "Smile", "Orbit", "Classic"]
+
+
+SERVICE_DOWN_FRIENDLY = \
+    "The face unlock service isn't running. Run: faceid-nim status"
+
+
+def split_daemon_error(error: object) -> tuple:
+    """Split a daemon failure into (display, technical).
+
+    ServiceUnknown / NameHasNoOwner (the bus name has no owner: the
+    daemon is stopped, crashed, or its policy never loaded) map to a
+    friendly display line; the raw GDBus text is kept as the technical
+    detail for the collapsible details row. Anything else passes
+    through unchanged so real errors are never masked."""
+    technical = str(error or "")
+    if ("ServiceUnknown" in technical or "NameHasNoOwner" in technical
+            or "was not provided" in technical
+            or "cannot reach" in technical):
+        return (SERVICE_DOWN_FRIENDLY, technical)
+    return (technical or "Daemon unavailable.", technical)
+
+
+def open_url(url: str, launcher=None) -> bool:
+    """Open *url* in the system browser. *launcher* is an injectable
+    callable used by tests; defaults to Gio.AppInfo.launch_default_for_uri.
+    Returns True on success, False on error. Only http(s) is allowed."""
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return False
+    try:
+        if launcher is not None:
+            launcher(url)
+            return True
+        Gio.AppInfo.launch_default_for_uri(url)
+        return True
+    except Exception:
+        logging.getLogger("faceid_app").exception("open_url failed")
+        return False
+
 # User-facing camera choices (stored in the app's own prefs, resolved
 # against actual discovered hardware before touching the daemon).
-CAMERA_MODE_LABELS = ["Automatic", "Normal camera (RGB)", "IR camera"]
-CAMERA_MODE_VALUES = ["auto", "rgb", "ir"]
+CAMERA_MODE_LABELS = ["Automatic", "Normal camera (RGB)", "IR camera", "Hybrid (RGB + IR)"]
+CAMERA_MODE_VALUES = ["auto", "rgb", "ir", "hybrid"]
 
 
-def _rgba_tuple(text: str) -> tuple:
-    """'#rrggbb' / 'rgba(...)' -> (r, g, b, a) floats, dark fallback."""
-    c = Gdk.RGBA()
-    if c.parse(str(text or "")):
-        return (c.red, c.green, c.blue, c.alpha)
-    return (0.082, 0.11, 0.15, 1.0)
+def _safe_timeout(v, default: float = 4000.0) -> float:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(f):
+        return default
+    return max(500.0, min(15000.0, f))
+
+
+def _combo_index(combo, idx: int) -> int:
+    """Clamp a Gtk DropDown index; INVALID_LIST_POSITION (4294967295)."""
+    try:
+        n = len(combo.get_model()) if combo.get_model() else 0
+    except Exception:
+        n = 0
+    if idx is None or idx < 0 or idx >= max(1, n):
+        return 0
+    return idx
 
 
 def _rgba_hex(rgba) -> str:
@@ -118,21 +232,31 @@ def setup_logging(debug: bool = False) -> None:
     root.info("app starting (pid %s)", os.getpid())
 
 STRICTNESS_NOTES = {
-    "off": ("Off: faces are never used to refuse access. Enrolled "
-            "templates are still stored, but nothing is ever gatekept "
-            "by them."),
-    "light": ("Light: a single matching template unlocks right away. "
-              "Fast, and the default -- most convenient, least strict."),
-    "heavy": ("Heavy: positive evidence of a live 3D face (a blink or "
-              "head motion) is required before unlocking. Harder to "
-              "fool with a photo or video replay, at the cost of a "
-              "slower unlock."),
+    "off": ("Off: recognition only, without liveness checks. A matching "
+            "face still unlocks; a non-matching face still does not. Not "
+            "recommended."),
+    "light": ("Light: a single matching template unlocks right away, "
+              "unless a spoof cue vetoes it. Fast, and the default -- "
+              "most convenient, least strict."),
+    "heavy": ("Heavy: a matching face plus positive evidence of a live "
+              "3D face (a blink or head motion) is required before "
+              "unlocking. Harder to fool with a photo or video replay, "
+              "at the cost of a slower unlock."),
 }
 
 CLI_COMMANDS = [
     ("Service status", "faceid-nim status"),
+    ("Full diagnostics", "faceid-nim diagnose"),
     ("Fetch / verify models", "sudo faceid-nim fetch-models"),
     ("Re-check installed models", "sudo faceid-nim verify-models"),
+    ("Check for model updates", "faceid-nim check-updates"),
+    ("Hardware tune suggestion", "faceid-nim tune"),
+    ("IR emitter probe", "faceid-nim ir-emitter --probe"),
+    ("Camera list (RGB/IR)", "faceid-nim devices"),
+    ("Fingerprint state", "busctl --system call org.faceidnim.Daemon1 "
+     "/org/faceidnim/Fingerprint1 org.faceidnim.Fingerprint1 GetState"),
+    ("Recent audit events", "sudo faceid-nim audit 20"),
+    ("Lock/unlock timeline", "faceid-nim timeline 20"),
     ("Watch daemon + worker logs", "journalctl -fu faceid-nimd -u faceid-vision"),
     ("Live D-Bus signal trace", "gdbus monitor --system --dest org.faceidnim.Daemon1"),
 ]
@@ -177,10 +301,11 @@ def run_diagnose() -> int:
 
 PAGES = [
     ("overview", "Overview", "avatar-default-symbolic"),
-    ("settings", "Settings", "preferences-system-symbolic"),
-    ("opening", "Opening", "applications-multimedia-symbolic"),
+    ("identities", "Identities", "system-users-symbolic"),
     ("cameras", "Cameras", "camera-web-symbolic"),
     ("security", "Security", "dialog-password-symbolic"),
+    ("settings", "Settings", "preferences-system-symbolic"),
+    ("fingerprint", "Fingerprint", "fingerprint-symbolic"),
     ("diagnostics", "Diagnostics", "utilities-system-monitor-symbolic"),
 ]
 
@@ -203,18 +328,37 @@ class Window(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application, daemon: Daemon):
         super().__init__(application=app, title="Face Unlock",
                          default_width=860, default_height=620)
+        # Audit 2026-10-06: a floor stops resize-induced overlap. The
+        # sidebar alone wants 236 px; 640x480 keeps every page readable.
+        self.set_size_request(640, 480)
         self.daemon = daemon
         self.toasts = Adw.ToastOverlay()
         log = logging.getLogger("faceid_app")
 
         self._settings_cache: dict = {}
+        # Last known landmark-backend state from diagnostics: True =
+        # landmarks live, False = known-unavailable, None = unknown
+        # (daemon unreachable or no diagnostics yet). The heavy-strictness
+        # gate reads this; it is refreshed on every _apply_refresh.
+        self._landmarks_ok: bool | None = None
+        # One-shot bypass for the heavy gate after explicit confirmation.
+        self._heavy_override = False
         self._id_rows: list = []
         self._diag_rows: list = []
         self._cam_rows: list = []
         self._opening_rows: list = []
         self._suspend_changes = False
+        self._refresh_openings_pending = False
+        self._opening_notify_id = 0
+        self._scanface_notify_id = 0
         self._refresh_generation = 0
         self._prefs = prefs.load()
+        if not prefs.has_user_value("animations_enabled"):
+            # First run: match the desktop's reduced-motion setting
+            # instead of defaulting the lock-screen animation on
+            # (round-2 audit). An explicit toggle afterwards wins.
+            self._prefs["animations_enabled"] = self._system_motion_ok()
+            prefs.save(self._prefs)
         self._openings = openings.load()
         self._editor_logo_path = ""
         self._plan = None
@@ -239,10 +383,11 @@ class Window(Adw.ApplicationWindow):
 
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
         self.stack.add_named(self._overview_page(), "overview")
-        self.stack.add_named(self._settings_page(), "settings")
-        self.stack.add_named(self._opening_page(), "opening")
+        self.stack.add_named(self._identities_page(), "identities")
         self.stack.add_named(self._cameras_page(), "cameras")
         self.stack.add_named(self._security_page(), "security")
+        self.stack.add_named(self._settings_page(), "settings")
+        self.stack.add_named(self._fingerprint_page(), "fingerprint")
         self.stack.add_named(self._diagnostics_page(), "diagnostics")
         self.stack.set_hexpand(True)
         self.stack.set_vexpand(True)
@@ -296,18 +441,25 @@ class Window(Adw.ApplicationWindow):
 
         box.append(Gtk.Box(vexpand=True))
 
-        credit = Gtk.Label(
-            label="Created by zang aka Gaurav-x111",
-            halign=Gtk.Align.CENTER,
-            margin_start=14, margin_end=14, margin_top=4)
-        credit.add_css_class("dim-label")
-        box.append(credit)
-        v = GLib.getenv("VERSION") or ""
-        foot = Gtk.Label(label=f"faceid-nim{v}",
-                         halign=Gtk.Align.CENTER,
-                         margin_top=2, margin_bottom=10)
-        foot.add_css_class("dim-label")
-        box.append(foot)
+        sep = Gtk.Separator(margin_start=16, margin_end=16, margin_top=6,
+                            margin_bottom=2)
+        box.append(sep)
+        github_row = Gtk.ListBox()
+        github_row.add_css_class("navigation-sidebar")
+        grow = Gtk.ListBoxRow()
+        grow.set_tooltip_text(GITHUB_TOOLTIP)
+        gitem = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10,
+                        margin_start=12, margin_end=12,
+                        margin_top=8, margin_bottom=8)
+        gitem.append(github_image(16))
+        glabel = Gtk.Label(label="GitHub ↗", xalign=0)
+        glabel.add_css_class("dim-label")
+        gitem.append(glabel)
+        grow.set_child(gitem)
+        github_row.append(grow)
+        github_row.connect("row-selected", self._on_github_nav)
+        github_row.set_margin_bottom(10)
+        box.append(github_row)
         return box
 
     def _on_nav(self, listbox, row) -> None:
@@ -319,7 +471,32 @@ class Window(Adw.ApplicationWindow):
         # row is simpler and works on every supported PyGObject version.
         self._title.set_text(getattr(row, "page_title", "Overview"))
 
+    def _on_github_nav(self, listbox, row) -> None:
+        if not row:
+            return
+        try:
+            listbox.unselect_all()
+        except Exception:
+            pass
+        if not open_url(GITHUB_URL):
+            self.toast("Could not open the browser for GitHub")
+
     # ---- pages --------------------------------------------------------
+    def _go(self, page: str) -> None:
+        """Navigate to a stack page and keep the sidebar selection in sync."""
+        try:
+            self.stack.set_visible_child_name(page)
+        except Exception:
+            return
+        for i, (name, _label, _icon) in enumerate(PAGES):
+            if name == page:
+                try:
+                    self.nav_list.select_row(
+                        self.nav_list.get_row_at_index(i))
+                except Exception:
+                    pass
+                break
+
     def _overview_page(self) -> Gtk.Widget:
         page = Adw.PreferencesPage()
         # PreferencesPage.add() only accepts PreferencesGroup on this
@@ -329,6 +506,41 @@ class Window(Adw.ApplicationWindow):
         hero_group.add(self._hero())
         page.add(hero_group)
 
+        self.overview_summary = Adw.PreferencesGroup(
+            title="Status",
+            description="Live summaries — details live on their own pages.")
+        self.overview_id_row = Adw.ActionRow(title="Identities")
+        go_id = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
+        go_id.connect("clicked", lambda _b: self._go("identities"))
+        self.overview_id_row.add_suffix(go_id)
+        self.overview_summary.add(self.overview_id_row)
+        self.ov_fp_row = Adw.SwitchRow(
+            title="Enable fingerprint unlock",
+            subtitle="Fingerprint on or off — use both, either one, or none "
+                     "as you need")
+        self.ov_fp_row.connect("notify::active", self._on_overview_fp)
+        self.overview_summary.add(self.ov_fp_row)
+        self.overview_fp_row = Adw.ActionRow(
+            title="Fingerprint", subtitle="Checking the reader…")
+        go_fp = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
+        go_fp.connect("clicked", lambda _b: self._go("fingerprint"))
+        self.overview_fp_row.add_suffix(go_fp)
+        self.overview_summary.add(self.overview_fp_row)
+        self.overview_cam_row = Adw.ActionRow(title="Cameras")
+        go_cam = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
+        go_cam.connect("clicked", lambda _b: self._go("cameras"))
+        self.overview_cam_row.add_suffix(go_cam)
+        self.overview_summary.add(self.overview_cam_row)
+        self.overview_sec_row = Adw.ActionRow(title="Security & service")
+        go_sec = Gtk.Button(label="Open", valign=Gtk.Align.CENTER)
+        go_sec.connect("clicked", lambda _b: self._go("security"))
+        self.overview_sec_row.add_suffix(go_sec)
+        self.overview_summary.add(self.overview_sec_row)
+        page.add(self.overview_summary)
+        return page
+
+    def _identities_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
         self.id_group = Adw.PreferencesGroup(
             title="Enrolled faces",
             description="Add several identities for the conditions you "
@@ -337,7 +549,21 @@ class Window(Adw.ApplicationWindow):
                         "identities.")
         page.add(self.id_group)
 
-        actions = Adw.PreferencesGroup(title="Try it out")
+        enrolled = Adw.PreferencesGroup(
+            title="Enrolled",
+            description="Face templates and fingerprint prints are stored "
+                        "separately. Either, both, or neither can be used.")
+        self.id_face_count_row = Adw.ActionRow(
+            title="Face enrolled", subtitle="Checking…")
+        enrolled.add(self.id_face_count_row)
+        self.id_fp_count_row = Adw.ActionRow(
+            title="Fingerprint enrolled", subtitle="Checking…")
+        enrolled.add(self.id_fp_count_row)
+        page.add(enrolled)
+
+        actions = Adw.PreferencesGroup(
+            title="Try it out",
+            description="Enroll and test without changing how you sign in.")
         row = Adw.ActionRow(title="Add a new identity",
                             subtitle="Nine poses, about 20 seconds")
         btn = Gtk.Button(label="Enroll", valign=Gtk.Align.CENTER)
@@ -345,6 +571,31 @@ class Window(Adw.ApplicationWindow):
         btn.connect("clicked", self.on_enroll)
         row.add_suffix(btn)
         actions.add(row)
+
+        fp_add = Adw.ActionRow(
+            title="Add a new fingerprint identity",
+            subtitle="Enroll a finger on the reader")
+        fp_btn = Gtk.Button(label="ADDD", valign=Gtk.Align.CENTER)
+        fp_btn.add_css_class("suggested-action")
+        fp_btn.connect("clicked", self.on_add_fingerprint_identity)
+        fp_add.add_suffix(fp_btn)
+        actions.add(fp_add)
+
+        fp_verify = Adw.ActionRow(
+            title="Test fingerprint identity",
+            subtitle="One-shot match against an enrolled print")
+        fp_verify_btn = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
+        fp_verify_btn.connect("clicked", self.on_test_fingerprint_identity)
+        fp_verify.add_suffix(fp_verify_btn)
+        actions.add(fp_verify)
+
+        fp_sensor = Adw.ActionRow(
+            title="Test fingerprint sensor",
+            subtitle="Check the reader is present and reachable")
+        fp_sensor_btn = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
+        fp_sensor_btn.connect("clicked", self.on_test_fingerprint_sensor)
+        fp_sensor.add_suffix(fp_sensor_btn)
+        actions.add(fp_sensor)
 
         test = Adw.ActionRow(
             title="Test a scan",
@@ -412,6 +663,18 @@ class Window(Adw.ApplicationWindow):
     def _settings_page(self) -> Gtk.Widget:
         page = Adw.PreferencesPage()
 
+        # Audit 2026-10-06: Settings used to fall back to defaults with
+        # only a transient toast when the daemon was down. The warning
+        # group below matches the Diagnostics "Cannot reach the daemon"
+        # pattern; hidden unless a refresh actually failed.
+        self.settings_warn_group = Adw.PreferencesGroup()
+        self.settings_warn_group.add(Adw.ActionRow(
+            title="Cannot reach the daemon",
+            subtitle="Settings show defaults and cannot be saved. "
+                     "Run: faceid-nim status"))
+        self.settings_warn_group.set_visible(False)
+        page.add(self.settings_warn_group)
+
         g = Adw.PreferencesGroup(title="Face unlock")
         self.cb_strict = Adw.ComboRow(
             title="Strictness",
@@ -437,6 +700,75 @@ class Window(Adw.ApplicationWindow):
         g.add(self.sp_timeout)
         page.add(g)
 
+        opts = Adw.PreferencesGroup(
+            title="Options",
+            description="Opt-in extras. All off by default.")
+        self.sw_timeline = Adw.SwitchRow(
+            title="Audit timeline (lock/unlock only)",
+            subtitle="JSON log of when this machine locked/unlocked. "
+                     "No sudo or command history is ever stored.")
+        self.sw_timeline.connect("notify::active", self.on_setting_changed)
+        opts.add(self.sw_timeline)
+        self.sw_speak = Adw.SwitchRow(
+            title="Speak greeting on unlock",
+            subtitle="Say your greeting on success. "
+                     "Per-user, stored on this machine only.")
+        self.sw_speak.connect("notify::active", self.on_speak_changed)
+        opts.add(self.sw_speak)
+        self.greeting_entry = Adw.EntryRow(title="Greeting text")
+        try:
+            self.greeting_entry.set_text(str(self._prefs.get("greeting_text", "Welcome {name}")))
+        except Exception:
+            pass
+        # EntryRow has no subtitle on libadwaita 1.4 — tooltip only.
+        try:
+            self.greeting_entry.set_tooltip_text("{name} = your identity")
+        except Exception:
+            pass
+        self._greeting_timer = 0
+        self.greeting_entry.connect("notify::text", self._on_greeting_edited)
+        opts.add(self.greeting_entry)
+        self.greeting_voice_entry = Adw.EntryRow(title="Voice (optional)")
+        try:
+            self.greeting_voice_entry.set_text(str(self._prefs.get("greeting_voice", "")))
+        except Exception:
+            pass
+        try:
+            self.greeting_voice_entry.set_tooltip_text("spd-say / espeak voice, blank = default")
+        except Exception:
+            pass
+        self.greeting_voice_entry.connect("notify::text", self._on_greeting_edited)
+        opts.add(self.greeting_voice_entry)
+        self.sp_greeting_rate = Adw.SpinRow.new_with_range(-100, 100, 5)
+        self.sp_greeting_rate.set_title("Speech speed")
+        self.sp_greeting_rate.set_subtitle("-100 slow … +100 fast, 0 = normal")
+        self.sp_greeting_rate.set_value(float(self._prefs.get("greeting_rate", 0)))
+        self.sp_greeting_rate.connect("notify::value", self._on_greeting_edited)
+        opts.add(self.sp_greeting_rate)
+        greet_test_row = Adw.ActionRow(
+            title="Hear greeting",
+            subtitle="Speaks your text now, no camera needed")
+        greet_test_btn = Gtk.Button(label="Play", valign=Gtk.Align.CENTER)
+        greet_test_btn.connect("clicked", lambda _b: self._test_greeting())
+        greet_test_row.add_suffix(greet_test_btn)
+        opts.add(greet_test_row)
+        tl_row = Adw.ActionRow(
+            title="View timeline",
+            subtitle="Lock/unlock JSON, newest last (empty until enabled)")
+        tl_btn = Gtk.Button(label="View", valign=Gtk.Align.CENTER)
+        tl_btn.connect("clicked", lambda _b: self._show_timeline())
+        tl_row.add_suffix(tl_btn)
+        opts.add(tl_row)
+        tune_row = Adw.ActionRow(
+            title="Auto-detect hardware + suggest threshold",
+            subtitle="Universal: works with RGB-only or IR machines, "
+                     "picks mode and suggests tau for your camera")
+        tune_btn = Gtk.Button(label="Auto-tune", valign=Gtk.Align.CENTER)
+        tune_btn.connect("clicked", lambda _b: self._auto_tune())
+        tune_row.add_suffix(tune_btn)
+        opts.add(tune_row)
+        page.add(opts)
+
         cam = Adw.PreferencesGroup(
             title="Camera",
             description="The daemon scans with the camera shown here. "
@@ -459,6 +791,11 @@ class Window(Adw.ApplicationWindow):
         self.ir_det_row = Adw.ActionRow(title="IR camera")
         self.ir_det_row.add_suffix(Gtk.Label(label="—"))
         cam.add(self.ir_det_row)
+
+        self.light_row = Adw.ActionRow(
+            title="Room light",
+            subtitle="unknown — refresh to sample")
+        cam.add(self.light_row)
 
         refresh_row = Adw.ActionRow(
             title="Refresh cameras",
@@ -493,6 +830,116 @@ class Window(Adw.ApplicationWindow):
         cam.add(att)
         page.add(cam)
         page.add(advanced)
+
+        fp = Adw.PreferencesGroup(
+            title="Fingerprint",
+            description="Optional fallback when the face is not recognised. "
+                        "Requires fprintd and a fingerprint enrolled with it.")
+        self.sw_fingerprint = Adw.SwitchRow(
+            title="Use fingerprint after a face miss",
+            subtitle="One extra chance on the reader; the password still works")
+        self.sw_fingerprint.connect("notify::active", self.on_setting_changed)
+        fp.add(self.sw_fingerprint)
+        self.sp_fp_window = Adw.SpinRow.new_with_range(1000, 10000, 500)
+        self.sp_fp_window.set_title("Fingerprint window (ms)")
+        self.sp_fp_window.set_subtitle(
+            "Upper bound only: never extends the PAM deadline")
+        self.sp_fp_window.connect("notify::value", self.on_setting_changed)
+        fp.add(self.sp_fp_window)
+        self.fp_reader_row = Adw.ActionRow(
+            title="Fingerprint reader",
+            subtitle="No fingerprint reader detected")
+        fp.add(self.fp_reader_row)
+        page.add(fp)
+
+        # Enrollment / storage UI: list enrolled fingers, delete a single
+        # print, and launch the guided tap-by-tap enroll dialog. Kept as a
+        # separate group so the policy controls above (the daemon-owned
+        # switch and window) stay independent of fprintd device state.
+        # A guarded import means a broken optional module degrades to a
+        # single explanatory row instead of taking down the whole page.
+        try:
+            from faceid_app.fingerprint_ui import FingerprintSettingsGroup
+            page.add(FingerprintSettingsGroup(self))
+        except Exception as e:
+            logging.getLogger("faceid_app").warning(
+                "fingerprint UI unavailable: %s", e)
+            fallback = Adw.PreferencesGroup(
+                title="Fingerprint enrollment",
+                description="The enrollment UI could not be loaded.")
+            fallback.add(Adw.ActionRow(
+                title="Fingerprint enrollment unavailable",
+                subtitle="Check the app log; face unlock still works."))
+            page.add(fallback)
+
+        # Appearance & Animation lives under Settings (not a top-level
+        # page). The groups below own cb_opening/cb_scan_face/etc exactly
+        # once, so selection and persistence stay wired.
+        for grp in self._appearance_groups():
+            page.add(grp)
+        return page
+
+    def _fingerprint_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+        control = Adw.PreferencesGroup(
+            title="Fingerprint unlock",
+            description="Fingerprint is optional. Use both face and "
+                        "fingerprint, either one alone, or neither — "
+                        "whatever you need. Your password always works.")
+        self.fp_page_switch = Adw.SwitchRow(
+            title="Enable fingerprint unlock",
+            subtitle="Off by default; enrollment alone never enables it")
+        self.fp_page_switch.connect("notify::active", self._on_overview_fp)
+        control.add(self.fp_page_switch)
+        self.fp_page_reader_row = Adw.ActionRow(
+            title="Fingerprint reader", subtitle="Checking…")
+        control.add(self.fp_page_reader_row)
+        self.fp_page_enrolled_row = Adw.ActionRow(
+            title="Fingerprint enrolled", subtitle="Checking…")
+        control.add(self.fp_page_enrolled_row)
+        self.fp_page_window_row = Adw.ActionRow(
+            title="Fingerprint window", subtitle="Set in Settings")
+        control.add(self.fp_page_window_row)
+        page.add(control)
+
+        actions = Adw.PreferencesGroup(
+            title="Try fingerprint",
+            description="These only test or enroll; they never unlock.")
+        add_row = Adw.ActionRow(
+            title="Add a new fingerprint identity",
+            subtitle="Enroll a finger with the reader")
+        add_btn = Gtk.Button(label="ADDD", valign=Gtk.Align.CENTER)
+        add_btn.add_css_class("suggested-action")
+        add_btn.connect("clicked", self.on_add_fingerprint_identity)
+        add_row.add_suffix(add_btn)
+        actions.add(add_row)
+        verify_row = Adw.ActionRow(
+            title="Test fingerprint identity",
+            subtitle="One-shot match against an enrolled print")
+        verify_btn = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
+        verify_btn.connect("clicked", self.on_test_fingerprint_identity)
+        verify_row.add_suffix(verify_btn)
+        actions.add(verify_row)
+        sensor_row = Adw.ActionRow(
+            title="Test fingerprint sensor",
+            subtitle="Check the reader is present and reachable")
+        sensor_btn = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
+        sensor_btn.connect("clicked", self.on_test_fingerprint_sensor)
+        sensor_row.add_suffix(sensor_btn)
+        actions.add(sensor_row)
+        page.add(actions)
+
+        try:
+            from faceid_app.fingerprint_ui import FingerprintSettingsGroup
+            page.add(FingerprintSettingsGroup(self))
+        except Exception as e:
+            logging.getLogger("faceid_app").warning(
+                "fingerprint section unavailable: %s", e)
+            fallback = Adw.PreferencesGroup(title="Fingerprint identities")
+            fallback.add(Adw.ActionRow(
+                title="Fingerprint management unavailable",
+                subtitle="Check the app log; face unlock still works."))
+            page.add(fallback)
         return page
 
     def _cameras_page(self) -> Gtk.Widget:
@@ -518,6 +965,15 @@ class Window(Adw.ApplicationWindow):
 
     def _security_page(self) -> Gtk.Widget:
         page = Adw.PreferencesPage()
+        # Same daemon-down pattern as Settings: the page is otherwise
+        # static, so a down daemon only surfaced post-click as a toast.
+        self.sec_warn_group = Adw.PreferencesGroup()
+        self.sec_warn_group.add(Adw.ActionRow(
+            title="Cannot reach the daemon",
+            subtitle="Removing face data may fail until the service is "
+                     "back. Run: faceid-nim status"))
+        self.sec_warn_group.set_visible(False)
+        page.add(self.sec_warn_group)
         grp = Adw.PreferencesGroup(title="What Face Unlock is not")
         grp.add(Adw.ActionRow(
             title="This is a convenience feature, not Face ID",
@@ -541,6 +997,29 @@ class Window(Adw.ApplicationWindow):
                      "readable by root alone. No photographs are kept."))
         page.add(grp)
 
+        fp = Adw.PreferencesGroup(title="Fingerprint fallback")
+        self.sec_fp_mode_row = Adw.ActionRow(
+            title="Fingerprint unlock", subtitle="Checking…")
+        fp.add(self.sec_fp_mode_row)
+        self.sec_fp_reader_row = Adw.ActionRow(
+            title="Fingerprint reader", subtitle="Checking…")
+        fp.add(self.sec_fp_reader_row)
+        fp.add(Adw.ActionRow(
+            title="Prints stay with fprintd",
+            subtitle="This app stores face templates only. Fingerprint "
+                     "prints are enrolled in and deleted from fprintd, "
+                     "never copied into our encrypted store."))
+        fp.add(Adw.ActionRow(
+            title="A print is a fallback, not a second factor",
+            subtitle="With fingerprint enabled, a recognised face unlocks "
+                     "directly and a missed face gets one reader attempt. "
+                     "Disabling either method leaves the other available."))
+        fp.add(Adw.ActionRow(
+            title="Your password always works",
+            subtitle="Face and fingerprint are conveniences. Neither "
+                     "replaces your password or weakens it."))
+        page.add(fp)
+
         danger = Adw.PreferencesGroup(title="Data")
         drow = Adw.ActionRow(
             title="Remove all face data",
@@ -558,6 +1037,23 @@ class Window(Adw.ApplicationWindow):
         page = Adw.PreferencesPage()
         self.diag_group = Adw.PreferencesGroup(title="Service state")
         page.add(self.diag_group)
+        self.diag_fp_group = Adw.PreferencesGroup(title="Fingerprint")
+        self.diag_fp_enabled_row = Adw.ActionRow(
+            title="Fingerprint unlock", subtitle="Checking…")
+        self.diag_fp_group.add(self.diag_fp_enabled_row)
+        self.diag_fp_reader_row = Adw.ActionRow(
+            title="Reader", subtitle="Checking…")
+        self.diag_fp_group.add(self.diag_fp_reader_row)
+        self.diag_fp_enrolled_row = Adw.ActionRow(
+            title="Enrolled prints", subtitle="Checking…")
+        self.diag_fp_group.add(self.diag_fp_enrolled_row)
+        self.diag_fp_window_row = Adw.ActionRow(
+            title="Window (ms)", subtitle="Checking…")
+        self.diag_fp_group.add(self.diag_fp_window_row)
+        self.diag_fp_allowed_row = Adw.ActionRow(
+            title="Allowed fingers", subtitle="Checking…")
+        self.diag_fp_group.add(self.diag_fp_allowed_row)
+        page.add(self.diag_fp_group)
         g = Adw.PreferencesGroup()
         row = Adw.ActionRow(title="Re-run checks")
         b = Gtk.Button(label="Refresh", valign=Gtk.Align.CENTER)
@@ -700,15 +1196,45 @@ class Window(Adw.ApplicationWindow):
             self._id_rows.append(r)
 
         self._settings_cache = s
+        fpdiag = diag.get("fingerprint")
+        fpdiag = fpdiag if isinstance(fpdiag, dict) else {}
+        fp_backend = self._fingerprint_backend()
+        try:
+            fp_enrolled = (fp_backend.list_enrolled_fingers()
+                           if fp_backend is not None else [])
+        except Exception:
+            fp_enrolled = []
+        if not isinstance(fp_enrolled, list):
+            fp_enrolled = []
+        fp_enabled = bool(s.get("fingerprint", False))
+        fp_reader = bool(fpdiag.get("reader")) or bool(
+            fp_backend is not None and fp_backend.has_device)
         self._suspend_changes = True
+        self.ov_fp_row.set_active(fp_enabled)
+        self.fp_page_switch.set_active(fp_enabled)
         self.sw_enabled.set_active(bool(s.get("enabled")))
         strict = str(s.get("strictness", "light"))
         if strict in STRICTNESS_NOTES:
             ind = ["off", "light", "heavy"].index(strict)
             self.cb_strict.set_selected(ind)
         self._update_strict_note(strict)
-        self.sp_timeout.set_value(float(s.get("scan_timeout_ms", 4000)))
+        self.sp_timeout.set_value(_safe_timeout(s.get("scan_timeout_ms", 4000)))
         self.sw_attention.set_active(bool(s.get("require_attention", True)))
+        self.sw_fingerprint.set_active(bool(s.get("fingerprint", False)))
+        self.sp_fp_window.set_value(
+            float(s.get("fingerprint_after_face_ms", 5000)))
+        self.sw_timeline.set_active(bool(s.get("timeline_enabled", False)))
+        self.sw_speak.set_active(bool(self._prefs.get("speak_greeting", False)))
+        self.sw_animations.set_active(
+            bool(self._prefs.get("animations_enabled", True)))
+        if self.greeting_entry.get_text() != str(self._prefs.get("greeting_text", "Welcome {name}")):
+            self.greeting_entry.set_text(str(self._prefs.get("greeting_text", "Welcome {name}")))
+        if self.greeting_voice_entry.get_text() != str(self._prefs.get("greeting_voice", "")):
+            self.greeting_voice_entry.set_text(str(self._prefs.get("greeting_voice", "")))
+        try:
+            self.sp_greeting_rate.set_value(float(self._prefs.get("greeting_rate", 0)))
+        except Exception:
+            pass
 
         # Camera block: selector reflects user intent (prefs), while the
         # detection rows and the daemon config reflect the resolved plan.
@@ -736,20 +1262,43 @@ class Window(Adw.ApplicationWindow):
             self._push_plan(plan)
 
         worker_up = bool(diag.get("worker_reachable"))
+        models_ready = diag.get("models_ready")
+        self.fp_reader_row.set_subtitle(
+            "Reader detected" if fp_reader else "No fingerprint reader detected")
+        self._update_fingerprint_rows(
+            ids, fp_enabled, fp_reader, fp_enrolled, fpdiag)
+        live = self._liveness_health(diag)
+        # Cache for the heavy-strictness gate in on_setting_changed.
+        liveness = diag.get("liveness")
+        self._landmarks_ok = (bool(liveness.get("landmarks_ok"))
+                              if isinstance(liveness, dict) else None)
+        daemon_down = bool(errors)
+        self.settings_warn_group.set_visible(daemon_down)
+        self.sec_warn_group.set_visible(daemon_down)
         if not s.get("enabled"):
             self._set_status("warn", "Face unlock is off")
         elif not ids:
             self._set_status("warn", "Enabled but no faces enrolled")
         elif not worker_up:
             self._set_status("bad", "Worker is not responding — check the logs")
+        elif models_ready is False:
+            self._set_status("bad",
+                             "Models are missing — run: sudo faceid-nim fetch-models")
+        elif not live["ok"]:
+            self._set_status("warn", live["summary"])
         else:
             self._set_status("ok",
                              f"{len(ids)} face{'s' if len(ids) != 1 else ''} "
                              "enrolled — ready")
 
         for k, v in diag.items():
-            r = Adw.ActionRow(title=str(k).replace("_", " "),
+            r = Adw.ActionRow(title=prefs.diag_title(k),
                               subtitle=self._diag_value(v))
+            # Long values (provider lists, model paths) wrap instead of
+            # running off the window, and stay selectable for copying
+            # into a terminal (round-2 audit).
+            r.set_subtitle_lines(3)
+            r.set_subtitle_selectable(True)
             self.diag_group.add(r)
             self._diag_rows.append(r)
         if not diag:
@@ -761,37 +1310,160 @@ class Window(Adw.ApplicationWindow):
             # One concise toast is enough; a down daemon must not make a
             # newly opened app look like it is throwing several errors.
             self.toast("Some service information could not be loaded")
+        # A feature that is not running gets said out loud, in the place
+        # the user looks. Silently implying a check that never ran is
+        # the failure mode this whole reporting chain exists to prevent.
+        if not live["ok"] and live["detail"]:
+            self.toast(live["detail"])
+        self._update_overview(ids, diag, errors)
         self._refresh_openings()
         return GLib.SOURCE_REMOVE
 
-    # ---- opening animation UI ----------------------------------------
-    def _opening_page(self) -> Gtk.Widget:
-        page = Adw.PreferencesPage()
+    def _update_fingerprint_rows(self, ids, enabled, reader, enrolled,
+                                 diag) -> None:
+        """Mirror live fingerprint state on every page that mentions it.
+
+        Reader presence and enrolled prints come from the daemon, never
+        from a guess: fprintd may be absent, and an enrolled face says
+        nothing at all about fingerprints.
+        """
+        prints = len(enrolled)
+        state = "On" if enabled else "Off"
+        reader_text = "reader detected" if reader else "no reader"
+        reader_label = ("Reader detected" if reader
+                        else "No fingerprint reader detected")
+        window = diag.get("window_ms")
+        window_text = f"{window if window is not None else 5000} ms"
+        allowed = diag.get("fingers") or []
+        try:
+            self.overview_fp_row.set_subtitle(
+                f"{state} · {reader_text} · {prints} print(s) enrolled")
+            self.id_face_count_row.set_subtitle(
+                f"{len(ids)} face(s) enrolled" if ids else "No faces enrolled")
+            self.id_fp_count_row.set_subtitle(
+                f"{prints} fingerprint(s) enrolled" if prints else
+                "None enrolled — add one in Try it out or Fingerprint")
+            self.fp_page_reader_row.set_subtitle(reader_label)
+            self.fp_page_enrolled_row.set_subtitle(
+                f"{prints} fingerprint(s) enrolled")
+            self.fp_page_window_row.set_subtitle(
+                f"{window_text} (change in Settings)")
+            self.sec_fp_mode_row.set_subtitle(
+                "Enabled — used after a face miss" if enabled else
+                "Disabled — face and password only")
+            self.sec_fp_reader_row.set_subtitle(reader_label)
+            self.diag_fp_enabled_row.set_subtitle(state)
+            self.diag_fp_reader_row.set_subtitle(reader_text)
+            self.diag_fp_enrolled_row.set_subtitle(
+                ", ".join(enrolled) if enrolled else "none")
+            self.diag_fp_window_row.set_subtitle(window_text)
+            self.diag_fp_allowed_row.set_subtitle(
+                ", ".join(allowed) if allowed else "any enrolled finger")
+        except Exception:
+            pass
+
+    def _update_overview(self, ids: list, diag: dict,
+                         errors: list[str]) -> None:
+        """Mirror hero-dot truth in the Overview summaries (never a toggle
+        alone)."""
+        try:
+            n = len(ids)
+            self.overview_id_row.set_subtitle(
+                f"{n} enrolled" if n else "No faces enrolled — setup required")
+            cams = self._discovery or []
+            self.overview_cam_row.set_subtitle(
+                f"{len(cams)} camera(s) detected" if cams
+                else "Camera unavailable — check Cameras")
+            if errors:
+                sec = "Service unavailable — check Diagnostics"
+            elif not self._settings_cache.get("enabled", False):
+                sec = "Disabled"
+            elif not ids:
+                sec = "Setup required — enroll an identity"
+            else:
+                live = self._liveness_health(diag)
+                sec = live["summary"] if not live["ok"] else "Ready"
+            self.overview_sec_row.set_subtitle(sec)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _liveness_health(diag: dict) -> dict:
+        """What is actually running, from the daemon's capabilities.
+
+        The daemon only fills this in when the worker answered, so an
+        empty dict means "not known" -- reported as unknown, never as
+        healthy.
+        """
+        live = diag.get("liveness")
+        if not isinstance(live, dict):
+            return {"ok": True, "summary": "", "detail": ""}
+        marks_ok = bool(live.get("landmarks_ok"))
+        anti_ok = bool(live.get("antispoof"))
+        if marks_ok and anti_ok:
+            return {"ok": True, "summary": "", "detail": ""}
+        if marks_ok and not anti_ok:
+            # ML anti-spoof deliberately off on this hardware: no
+            # verified export passes on the camera (each tested model
+            # calls live faces spoofs), so the worker runs the
+            # classical cues instead. Unlock is fully working — say so
+            # first, or every user reads this as breakage.
+            return {"ok": False,
+                    "summary": "ML anti-spoof off — classical checks active",
+                    "detail": ("Face unlock works normally. Running: "
+                               "moire, glare, blink, 3D and attention "
+                               "checks. The ML model stays off: no verified "
+                               "export passes on this camera.")}
+        lost = []
+        if not marks_ok:
+            lost.append("blink / 3D / attention")
+        if not anti_ok:
+            lost.append("ML anti-spoof")
+        summary = "Liveness reduced: no " + ", no ".join(lost)
+        detail = ("Face unlock still works, but these checks are NOT "
+                  "running: " + ", ".join(lost) + ".")
+        if not marks_ok:
+            detail += (" Heavy strictness cannot be satisfied until the "
+                       "landmark model is installed (sudo faceid-nim "
+                       "fetch-models).")
+        return {"ok": False, "summary": summary, "detail": detail}
+
+    # ---- appearance & animation UI (Settings subsection) --------------
+    def _appearance_groups(self) -> list:
+        """Build the Appearance & Animation groups. Called once from
+        _settings_page so selection lives under Settings.
+        Persisted openings.json ids/values are unchanged."""
+        groups: list = []
+
+        anim = Adw.PreferencesGroup(
+            title="Animations",
+            description="Turn the lock-screen motion off to show results "
+                        "instantly, without sweeps or springs. Applies at "
+                        "the very next scan — no reload, no restart.")
+        self.sw_animations = Adw.SwitchRow(
+            title="Play animations",
+            subtitle="Off shows Verified / Not recognized immediately")
+        self.sw_animations.set_active(
+            bool(self._prefs.get("animations_enabled", True)))
+        self.sw_animations.connect("notify::active",
+                                   self.on_animations_changed)
+        anim.add(self.sw_animations)
+        groups.append(anim)
 
         sel = Adw.PreferencesGroup(
-            title="Opening animation",
-            description="Plays while the lock-screen pill grows at the "
-                        "start of a scan. The choice applies at the very "
-                        "next lock — no extension reload, no restart.")
+            title="Appearance & Animation: opening animation",
+            description="Glance video pill is the default — the real "
+                        "unlock video, playing on the lock screen. The "
+                        "choice applies at the very next lock — no "
+                        "extension reload, no restart.")
         self.cb_opening = Adw.ComboRow(
             title="Active animation",
             subtitle="Pick how the lock screen begins",
             model=Gtk.StringList.new([]))
-        self.cb_opening.connect("notify::selected", self.on_opening_selected)
+        self._opening_notify_id = self.cb_opening.connect(
+            "notify::selected", self.on_opening_selected)
         sel.add(self.cb_opening)
-
-        prev = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10,
-                       margin_top=4)
-        self.preview_area = Gtk.DrawingArea(width_request=46,
-                                            height_request=30)
-        self.preview_area.set_draw_func(self._draw_opening_preview, None)
-        prev.append(self.preview_area)
-        self.preview_label = Gtk.Label(label="", xalign=0, hexpand=True,
-                                       wrap=True)
-        self.preview_label.add_css_class("dim-label")
-        prev.append(self.preview_label)
-        sel.add(prev)
-        page.add(sel)
+        groups.append(sel)
 
         faceg = Adw.PreferencesGroup(
             title="Scanner",
@@ -801,29 +1473,28 @@ class Window(Adw.ApplicationWindow):
                         "the look.")
         self.cb_scan_face = Adw.ComboRow(
             title="Scan face",
-            subtitle="Arena (premium halo/crest) or the classic sweep",
-            model=Gtk.StringList.new(["Arena (default)", "Classic"]))
-        self.cb_scan_face.connect("notify::selected",
-                                  self.on_scan_face_selected)
+            subtitle="iPhone (default), Smile (same face), Orbit (halo/crest) or Classic",
+            model=Gtk.StringList.new(SCAN_FACE_LABELS))
+        self._scanface_notify_id = self.cb_scan_face.connect(
+            "notify::selected", self.on_scan_face_selected)
         faceg.add(self.cb_scan_face)
-        page.add(faceg)
+        groups.append(faceg)
 
-        pvgroup = Adw.PreferencesGroup(
-            title="Preview",
-            description="Watch the full Verified → Welcome sequence on the "
-                        "lock pill right now. No camera and no "
-                        "authentication — a developer preview only, so you "
-                        "can tune the animation without standing at the "
-                        "screen.")
-        prow = Adw.ActionRow(
-            title="Preview success animation",
-            subtitle="Ring sweep, check, Verified, Welcome, identity")
-        pb = Gtk.Button(label="Preview", valign=Gtk.Align.CENTER)
-        pb.add_css_class("suggested-action")
-        pb.connect("clicked", self._preview_success)
-        prow.add_suffix(pb)
-        pvgroup.add(prow)
-        page.add(pvgroup)
+        livegroup = Adw.PreferencesGroup(
+            title="Try it live",
+            description="Runs a real scan through the camera and the "
+                        "daemon — the lock pill animates exactly as when "
+                        "you open the laptop. Recognised / Not recognised, "
+                        "nothing is unlocked.")
+        liverow = Adw.ActionRow(
+            title="Run a real scan now",
+            subtitle="Look at the camera; the result toasts below")
+        livebtn = Gtk.Button(label="Scan", valign=Gtk.Align.CENTER)
+        livebtn.add_css_class("suggested-action")
+        livebtn.connect("clicked", self.on_test)
+        liverow.add_suffix(livebtn)
+        livegroup.add(liverow)
+        groups.append(livegroup)
 
         make = Adw.PreferencesGroup(title="Make your own")
         row = Adw.ActionRow(
@@ -835,7 +1506,7 @@ class Window(Adw.ApplicationWindow):
         b.connect("clicked", lambda _b: self._open_editor())
         row.add_suffix(b)
         make.add(row)
-        page.add(make)
+        groups.append(make)
 
         get = Adw.PreferencesGroup(
             title="Get animations",
@@ -867,14 +1538,14 @@ class Window(Adw.ApplicationWindow):
         bb.connect("clicked", self._browse_community)
         brow.add_suffix(bb)
         get.add(brow)
-        page.add(get)
+        groups.append(get)
 
         self.opening_group = Adw.PreferencesGroup(
             title="Your animations",
             description="Edit, export for sharing, publish to GitHub, "
                         "or delete.")
-        page.add(self.opening_group)
-        return page
+        groups.append(self.opening_group)
+        return groups
 
     @staticmethod
     def _opening_summary(s: dict) -> str:
@@ -888,47 +1559,67 @@ class Window(Adw.ApplicationWindow):
             parts.append(f'“{s["text"]}”')
         return " · ".join(parts)
 
+    @staticmethod
+    def _duration_label(s: dict) -> str:
+        ms = int(s.get("fade_ms") or 420)
+        if ms < 1000:
+            return f"{ms}ms"
+        return f"{ms / 1000:.1f}s"
+
     def on_scan_face_selected(self, row, _param=None):
-        face = "classic" if row.get_selected() == 1 else "arena"
+        if self._suspend_changes:
+            return
+        sel = row.get_selected()
+        face = SCAN_FACE_VALUES[min(sel, len(SCAN_FACE_VALUES) - 1)] \
+            if sel != Gtk.INVALID_LIST_POSITION else SCAN_FACE_VALUES[0]
         self._openings["scan_face"] = face
         openings.save(self._openings)
-        logging.getLogger("faceid_app").info("scan face set to %s", face)
+        logging.getLogger("faceid_app").info("scan face changed")
 
     def _refresh_openings(self) -> None:
         cfg = self._openings
         ids = openings.all_ids(cfg)
 
+        # Rebuilding the ComboRow model from inside its own
+        # notify::selected emission re-triggers the emission at native
+        # level (infinite loop -> hang / segfault). Block both row
+        # handlers for the whole rebuild so programmatic changes are
+        # never observed; the suspend flag stays as a second guard.
         self._suspend_changes = True
-        self.cb_scan_face.set_selected(
-            1 if cfg.get("scan_face", "arena") == "classic" else 0)
-        names = []
-        for vid in ids:
-            s = openings.spec(cfg, vid) or {}
-            parts = [s.get("name") or vid]
-            if s.get("kind") == "builtin":
-                parts.append("(built-in)")
-            names.append(" ".join(parts))
-        self.cb_opening.set_model(Gtk.StringList.new(names))
-        active = cfg.get("active") or "logo"
-        if active in ids:
-            self.cb_opening.set_selected(ids.index(active))
-        self._suspend_changes = False
-
-        s = openings.spec(cfg, active) or {}
-        desc = s.get("description") or ""
-        if s.get("kind") == "custom":
-            desc = f"{desc}  ·  {self._opening_summary(s)}" if desc \
-                else self._opening_summary(s)
-        self.preview_label.set_text(desc)
-        self.preview_area.queue_draw()
+        self._block_opening_signals(True)
+        try:
+            _face_idx = {v: i for i, v in enumerate(SCAN_FACE_VALUES)}
+            self.cb_scan_face.set_selected(
+                _face_idx.get(cfg.get("scan_face", SCAN_FACE_VALUES[0]), 0))
+            names = []
+            for vid in ids:
+                s = openings.spec(cfg, vid) or {}
+                parts = [s.get("name") or vid]
+                if s.get("kind") == "builtin":
+                    parts.append("(built-in)")
+                names.append(" ".join(parts))
+            self.cb_opening.set_model(Gtk.StringList.new(names))
+            active = cfg.get("active") or "iphone"
+            if active in ids:
+                self.cb_opening.set_selected(ids.index(active))
+        finally:
+            self._block_opening_signals(False)
+            self._suspend_changes = False
 
         self._clear(self.opening_group, self._opening_rows)
+        active_id = cfg.get("active") or "iphone"
         for vid in ids:
             if vid in openings.BUILTIN:
                 continue
             s = openings.spec(cfg, vid) or {}
-            row = Adw.ActionRow(title=s.get("name") or vid,
+            is_active = vid == active_id
+            title = s.get("name") or vid
+            if is_active:
+                title = f"{title}  ✓"
+            row = Adw.ActionRow(title=title,
                                 subtitle=self._opening_summary(s))
+            if is_active:
+                row.add_css_class("active-opening")
             for icon, tip, fn in (
                     ("preferences-system-symbolic", "Edit",
                      lambda b, v=vid: self._open_editor(v)),
@@ -950,33 +1641,43 @@ class Window(Adw.ApplicationWindow):
             self.opening_group.add(r)
             self._opening_rows.append(r)
 
-    def _draw_opening_preview(self, area, cr, w, h, _data) -> None:
-        s = openings.spec(self._openings,
-                          self._openings.get("active") or "logo") or {}
-        bg = _rgba_tuple(s.get("bg") or "rgba(14, 18, 26, 0.82)")
-        accent = _rgba_tuple(s.get("accent") or "#a5d8ff")
-        cr.scale(w, h)
-        radius = 0.5
-        cr.move_to(radius, 0.0)
-        cr.line_to(1.0 - radius, 0.0)
-        cr.arc(1.0 - radius, 0.5, radius, -math.pi / 2, math.pi / 2)
-        cr.line_to(radius, 1.0)
-        cr.arc(radius, 0.5, radius, math.pi / 2, 3 * math.pi / 2)
-        cr.close_path()
-        cr.set_source_rgba(*bg)
-        cr.fill_preserve()
-        cr.set_line_width(0.02)
-        cr.set_source_rgba(*accent)
-        cr.stroke()
-        if s.get("ring"):
-            cr.set_source_rgba(*accent)
-            cr.arc(0.36, 0.5, 0.22, 0, 2 * math.pi)
-            cr.set_line_width(0.03)
-            cr.stroke()
-        else:
-            cr.set_source_rgba(*accent)
-            cr.arc(0.36, 0.5, 0.12, 0, 2 * math.pi)
-            cr.fill()
+    def _block_opening_signals(self, block: bool) -> None:
+        """Block/unblock the opening + scan-face row handlers (native,
+        via handler ids). Used while rebuilding row models so a
+        programmatic set_model/set_selected can never re-enter the
+        selection handlers and loop the notify emission."""
+        for row, hid in ((getattr(self, "cb_opening", None),
+                          getattr(self, "_opening_notify_id", 0)),
+                         (getattr(self, "cb_scan_face", None),
+                          getattr(self, "_scanface_notify_id", 0))):
+            try:
+                if row is not None and hid:
+                    if block:
+                        row.handler_block(hid)
+                    else:
+                        row.handler_unblock(hid)
+            except Exception:
+                pass
+
+    def _schedule_openings_refresh(self) -> None:
+        """Defer a full openings refresh past the current signal
+        emission. Rebuilding the ComboRow model synchronously inside
+        its own notify::selected hangs/crashes the app; one idle
+        callback (coalesced) avoids the re-entrancy entirely."""
+        if self._refresh_openings_pending:
+            return
+        self._refresh_openings_pending = True
+
+        def _later() -> bool:
+            self._refresh_openings_pending = False
+            try:
+                self._refresh_openings()
+            except Exception:
+                logging.getLogger("faceid_app").exception(
+                    "openings refresh failed")
+            return False
+
+        GLib.idle_add(_later)
 
     def on_opening_selected(self, *_a) -> None:
         if self._suspend_changes:
@@ -985,37 +1686,16 @@ class Window(Adw.ApplicationWindow):
         ids = openings.all_ids(self._openings)
         if 0 <= idx < len(ids):
             vid = ids[idx]
+            if self._openings.get("active") == vid:
+                return
             if openings.set_active(self._openings, vid):
-                self._refresh_openings()
+                # Cheap bits now (no signals involved); the model
+                # rebuild is deferred past this emission — doing it
+                # here re-enters notify::selected and wedges the app.
                 s = openings.spec(self._openings, vid) or {}
+                self._schedule_openings_refresh()
                 self.toast(f"Opening animation: {s.get('name') or vid} "
                            "(next lock)")
-
-    def _preview_success(self, _b=None) -> None:
-        """Developer-only: ask the daemon to play the full success
-        sequence on the lock pill (ring, check, Verified, Welcome,
-        identity). The daemon only emits ScanState -- it can never
-        unlock anything or touch a decision path."""
-
-        def run():
-            identity = ""
-            try:
-                for name, enabled, _model in self.daemon.list_identities():
-                    if enabled:
-                        identity = name
-                        break
-                self.daemon.preview_animation(identity)
-                return None
-            except Exception:
-                return "unavailable"
-
-        def then(res):
-            if res is None:
-                self.toast("Success animation previewing now")
-            else:
-                self.toast("Preview unavailable — is the daemon up to date?")
-
-        self._thread(run, then)
 
     def _thread(self, fn, then) -> None:
         """Run blocking work off the UI thread, then apply on the main one."""
@@ -1215,12 +1895,41 @@ class Window(Adw.ApplicationWindow):
         try:
             vid = openings.install_package(f.get_path())
         except ValueError as e:
+            if "already exists" in str(e):
+                self._confirm_replace_file(f.get_path(), str(e))
+                return
             self.toast(str(e))
             return
         self._openings = openings.load()
         openings.set_active(self._openings, vid)
         self._refresh_openings()
         self.toast(f"Installed {vid} — now active")
+
+    def _confirm_replace_file(self, path: str, reason: str) -> None:
+        dlg = Adw.AlertDialog(
+            heading="Replace this animation?",
+            body=f"{reason}. Replacing deletes your current variant "
+                 "before installing the package.")
+        dlg.add_response("cancel", "Keep mine")
+        dlg.add_response("replace", "Replace")
+        dlg.set_response_appearance("replace",
+                                    Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def on_response(_d, resp: str) -> None:
+            if resp != "replace":
+                return
+            try:
+                vid = openings.install_package(path, overwrite=True)
+            except ValueError as e:
+                self.toast(str(e))
+                return
+            self._openings = openings.load()
+            openings.set_active(self._openings, vid)
+            self._refresh_openings()
+            self.toast(f"Installed {vid} — now active")
+
+        dlg.connect("response", on_response)
+        dlg.present(self)
 
     def _open_url_install(self, _b=None) -> None:
         entry = Gtk.Entry()
@@ -1292,16 +2001,42 @@ class Window(Adw.ApplicationWindow):
 
     def _install_url(self, url: str, label: str = "") -> None:
         self.toast(f"Installing {label or url}…")
-        self._thread(lambda: openings.download_and_install(url), self._done_url)
+        self._thread(lambda: openings.download_and_install(url),
+                     lambda res: self._done_url(res, url=url, label=label))
 
-    def _done_url(self, result) -> None:
+    def _done_url(self, result, url: str = "", label: str = "") -> None:
         if isinstance(result, Exception):
+            if "already exists" in str(result) and url:
+                self._confirm_replace_url(url, label, str(result))
+                return
             self.toast(f"Install failed: {result}")
             return
         self._openings = openings.load()
         openings.set_active(self._openings, result)
         self._refresh_openings()
         self.toast(f"Installed {result} — now active")
+
+    def _confirm_replace_url(self, url: str, label: str,
+                             reason: str) -> None:
+        dlg = Adw.AlertDialog(
+            heading="Replace this animation?",
+            body=f"{reason}. Replacing deletes your current variant "
+                 "before installing the download.")
+        dlg.add_response("cancel", "Keep mine")
+        dlg.add_response("replace", "Replace")
+        dlg.set_response_appearance("replace",
+                                    Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def on_response(_d, resp: str) -> None:
+            if resp != "replace":
+                return
+            self.toast(f"Installing {label or url}…")
+            self._thread(
+                lambda: openings.download_and_install(url, overwrite=True),
+                lambda res: self._done_url(res))
+
+        dlg.connect("response", on_response)
+        dlg.present(self)
 
     # -- share / delete ------------------------------------------------
     def _open_share(self, variant_id: str) -> None:
@@ -1316,10 +2051,10 @@ class Window(Adw.ApplicationWindow):
             self.toast(str(e))
             return
         name = s["name"]
-        gist = (f"gh gist create '{path}' --public "
-                f"--desc '{name} — faceid-nim opening animation'")
-        rel = (f"gh release create v1 '{path}' "
-               f"--repo <you>/<repo> --generate-notes")
+        gist = (f"gh gist create {shlex.quote(path)} --public "
+                f"--desc {shlex.quote(name + ' — faceid-nim opening animation')}")
+        rel = (f"gh release create v1 {shlex.quote(path)} "
+                f"--repo <you>/<repo> --generate-notes")
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
                       width_request=470)
         head = Gtk.Label(label=f"Exported to\n{path}", xalign=0, wrap=True)
@@ -1358,6 +2093,10 @@ class Window(Adw.ApplicationWindow):
         dlg.present(self)
 
     def _delete_opening(self, variant_id: str) -> None:
+        cfg = self._openings
+        s = openings.spec(cfg, variant_id)
+        name = s.get("name") if s else variant_id
+        snapshot = dict(s or {})
         dlg = Adw.AlertDialog(
             heading="Delete this animation?",
             body="The animation and its logo files are removed from this "
@@ -1370,21 +2109,67 @@ class Window(Adw.ApplicationWindow):
             if resp == "delete":
                 if openings.remove_variant(self._openings, variant_id):
                     self._refresh_openings()
-                    self.toast("Animation deleted")
+                    self._show_undo_toast(variant_id, name, snapshot)
 
         dlg.connect("response", on_response)
         dlg.present(self)
+
+    def _show_undo_toast(self, variant_id: str, name: str,
+                         snapshot: dict | None = None) -> None:
+        # Snapshot the full spec so Undo restores colours/text/ease, not a
+        # blank stub. Logo files are already removed by remove_variant, so
+        # logo-bearing variants restore without their file (description
+        # notes this); spec colours/text survive.
+        snapshot = dict(snapshot or {})
+        toast = Adw.Toast(title=f"Deleted {name}")
+        toast.set_button_label("Undo")
+        toast.connect("button-clicked",
+                      lambda _t: self._undo_delete(variant_id, name, snapshot))
+        toast.set_timeout(5)
+        self.toasts.add_toast(toast)
+
+    def _undo_delete(self, variant_id: str, name: str,
+                     snapshot: dict | None = None) -> None:
+        cfg = self._openings
+        spec = dict(snapshot or {})
+        spec.setdefault("kind", "custom")
+        spec.setdefault("name", name)
+        spec.setdefault("ease", "outCubic")
+        spec.setdefault("fade_ms", 420)
+        spec.setdefault("scale", True)
+        spec.setdefault("ring", False)
+        cfg.setdefault("variants", {})[variant_id] = spec
+        openings.save(cfg)
+        self._openings = openings.load()
+        self._refresh_openings()
+        self.toast(f"Restored {name}")
 
     # ---- camera UI ---------------------------------------------------
     def on_camera_mode_changed(self, *_a) -> None:
         if self._suspend_changes:
             return
-        mode = CAMERA_MODE_VALUES[self.cb_camera_mode.get_selected()]
+        sel = self.cb_camera_mode.get_selected()
+        if sel == Gtk.INVALID_LIST_POSITION:
+            return
+        mode = CAMERA_MODE_VALUES[min(sel, len(CAMERA_MODE_VALUES) - 1)]
         self._prefs["camera_mode"] = mode
         prefs.save(self._prefs)
         self._push_plan(camera_discovery.resolve_plan(self._prefs,
                                                       self._discovery))
         logging.getLogger("faceid_app").info("camera mode set to %s", mode)
+
+    def _set_settings_async(self, settings: dict, on_success) -> None:
+        def finished(error):
+            if error:
+                self.toast(str(error))
+                return
+            self._settings_cache = dict(settings)
+            on_success()
+
+        try:
+            self.daemon.set_settings_async(settings, finished)
+        except DaemonError as e:
+            self.toast(str(e))
 
     def _push_plan(self, plan: dict) -> None:
         s = dict(self._settings_cache or {})
@@ -1392,12 +2177,8 @@ class Window(Adw.ApplicationWindow):
             return
         s["mode"] = plan["mode"]
         s["camera"] = plan["camera"] or ""
-        s["ir_camera"] = plan["ir_camera"]
-        try:
-            self.daemon.set_settings(s)
-            self._settings_cache = s
-        except DaemonError as e:
-            self.toast(str(e))
+        s["ir_camera"] = plan["ir_camera"] or ""
+        self._set_settings_async(s, lambda: None)
         self._update_camera_ui(plan)
 
     def _update_camera_ui(self, plan: dict) -> None:
@@ -1417,14 +2198,37 @@ class Window(Adw.ApplicationWindow):
         self.rgb_det_row.set_subtitle(rgb_lab)
         self.ir_det_row.set_subtitle(ir_lab)
 
-        used = f"{'IR' if mode == 'ir' else 'RGB'} camera"
-        used_path = plan.get("ir_camera") if mode == "ir" else plan.get("camera")
+        if mode == "ir":
+            used, used_path = "IR camera", plan.get("ir_camera")
+        elif mode == "hybrid":
+            used = "Hybrid (RGB+IR)"
+            cam = plan.get("camera") or ""
+            iir = plan.get("ir_camera") or ""
+            used_path = f"{cam} + {iir}".strip(" +")
+        elif mode == "auto":
+            used = "Automatic (light-picks RGB/IR)"
+            cam = plan.get("camera") or ""
+            iir = plan.get("ir_camera") or ""
+            used_path = f"{cam} + {iir}".strip(" +")
+        else:
+            used, used_path = "RGB camera", plan.get("camera")
         if used_path:
             subtitle = f"{used} · {used_path}"
         else:
             subtitle = f"{used} · none available"
         prefix = "Automatic: " if want == "auto" else ""
         self.cb_camera_mode.set_subtitle(prefix + subtitle)
+
+        # Room-light readout: best-effort cv2 sample on the RGB device.
+        # Never crashes the UI: busy/missing device -> "unknown".
+        try:
+            luma = camera_discovery.sample_light(plan.get("camera"))
+            self.light_row.set_subtitle(camera_discovery.light_label(luma))
+        except Exception:
+            try:
+                self.light_row.set_subtitle("Room light: unknown")
+            except Exception:
+                pass
 
         self._update_camera_page(plan)
 
@@ -1438,6 +2242,7 @@ class Window(Adw.ApplicationWindow):
         self.cam_chip.set_text(" · ".join(parts))
 
     def _update_camera_page(self, plan: dict) -> None:
+        self._clear(self.cam_group, self._cam_rows)
         for cam in plan.get("cameras", []):
             w, h = cam.max_resolution
             res = f"{w}x{h}" if w else "n/a"
@@ -1479,6 +2284,16 @@ class Window(Adw.ApplicationWindow):
             return "yes"
         if v is False:
             return "no"
+        if isinstance(v, dict):
+            # The daemon nests liveness/accel/worker detail. Render the
+            # fields a person acts on; never dump a raw dict repr into a
+            # settings row.
+            return "; ".join(
+                f"{k}={val}" for k, val in v.items()
+                if val not in (None, "", [], False) or k.endswith("_ok")
+            ) or "unknown"
+        if isinstance(v, list):
+            return ", ".join(str(x) for x in v) if v else "none"
         return str(v)
 
     def _on_camera_edited(self, _row, _pspec) -> None:
@@ -1507,18 +2322,241 @@ class Window(Adw.ApplicationWindow):
         if s is None:
             return
         s = dict(s)
+        was_enabled = bool(s.get("enabled"))
         s["enabled"] = self.sw_enabled.get_active()
-        strict = ["off", "light", "heavy"][self.cb_strict.get_selected()]
+        sel = self.cb_strict.get_selected()
+        if sel == Gtk.INVALID_LIST_POSITION:
+            sel = 1
+        strict = ["off", "light", "heavy"][min(sel, 2)]
+        prev = str(s.get("strictness", "light"))
+        # Audit 2026-10-06: heavy without landmarks rejects every real
+        # attempt ("no liveness confirmation"), so selecting it blind
+        # locks the user into a mode that can never unlock. Require an
+        # explicit confirmation instead of writing it unconditionally.
+        if (strict == "heavy" and prev != "heavy"
+                and self._landmarks_ok is False
+                and not getattr(self, "_heavy_override", False)):
+            self._confirm_heavy_without_landmarks(prev)
+            return
+        self._heavy_override = False
         s["strictness"] = strict
         s["scan_timeout_ms"] = int(self.sp_timeout.get_value())
         s["require_attention"] = self.sw_attention.get_active()
+        s["fingerprint"] = self.sw_fingerprint.get_active()
+        s["fingerprint_after_face_ms"] = int(self.sp_fp_window.get_value())
+        s["timeline_enabled"] = self.sw_timeline.get_active()
         self._update_strict_note(strict)
-        try:
-            self.daemon.set_settings(s)
-            self._settings_cache = s
+
+        def saved():
             self.refresh_status_only()
+
+        if s["enabled"] != was_enabled:
+            def pam_saved(error):
+                if error:
+                    self.toast(str(error))
+                    return
+                self._set_settings_async(s, saved)
+            try:
+                self.daemon.set_pam_enabled_async(s["enabled"], pam_saved)
+            except DaemonError as e:
+                self.toast(str(e))
+        else:
+            self._set_settings_async(s, saved)
+
+    def _confirm_heavy_without_landmarks(self, prev: str) -> None:
+        dlg = Adw.AlertDialog(
+            heading="Heavy strictness needs landmarks",
+            body="The landmark model is unavailable, so Heavy cannot be "
+                 "satisfied: every face attempt will be rejected until it "
+                 "is installed (sudo faceid-nim fetch-models). "
+                 "Switch to Heavy anyway?")
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("heavy", "Use heavy anyway")
+        dlg.set_response_appearance("heavy",
+                                    Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def on_response(_d, r):
+            if r != "heavy":
+                # Back out: restore the previous selection without
+                # re-triggering the save path.
+                self._suspend_changes = True
+                try:
+                    if prev in ("off", "light", "heavy"):
+                        self.cb_strict.set_selected(
+                            ("off", "light", "heavy").index(prev))
+                    self._update_strict_note(prev)
+                finally:
+                    self._suspend_changes = False
+                return
+            # Confirmed: one-shot bypass, then re-drive the save.
+            self._heavy_override = True
+            self.on_setting_changed()
+
+        dlg.connect("response", on_response)
+        dlg.present(self)
+
+    def on_speak_changed(self, *_a) -> None:
+        if self._suspend_changes:
+            return
+        self._prefs["speak_greeting"] = bool(self.sw_speak.get_active())
+        prefs.save(self._prefs)
+        self.toast("Greeting speech on" if self._prefs["speak_greeting"]
+                   else "Greeting speech off")
+
+    @staticmethod
+    def _system_motion_ok() -> bool:
+        """Desktop reduced-motion setting. Fail-open to True (animations
+        on, the historical default) when GTK settings are unreadable,
+        e.g. in headless tests — never fail-closed into surprising UI."""
+        try:
+            settings = Gtk.Settings.get_default()
+            if settings is None:
+                return True
+            return bool(settings.get_property("gtk-enable-animations"))
+        except Exception:
+            return True
+
+    def on_animations_changed(self, *_a) -> None:
+        if self._suspend_changes:
+            return
+        self._prefs["animations_enabled"] = bool(
+            self.sw_animations.get_active())
+        prefs.save(self._prefs)
+        self.toast("Animations on" if self._prefs["animations_enabled"]
+                   else "Animations off")
+
+    def _on_greeting_edited(self, _row, _pspec=None) -> None:
+        if getattr(self, "_suspend_changes", False):
+            return
+        if getattr(self, "_greeting_timer", 0):
+            try:
+                GLib.source_remove(self._greeting_timer)
+            except Exception:
+                pass
+        self._greeting_timer = GLib.timeout_add(600, self._apply_greeting)
+
+    def _apply_greeting(self) -> bool:
+        self._greeting_timer = 0
+        try:
+            text = self.greeting_entry.get_text().strip()[:120] or "Welcome {name}"
+            voice = self.greeting_voice_entry.get_text().strip()[:48]
+            rate = int(self.sp_greeting_rate.get_value())
+            rate = max(-100, min(100, rate))
+        except Exception:
+            return GLib.SOURCE_REMOVE
+        self._prefs["greeting_text"] = text
+        self._prefs["greeting_voice"] = voice
+        self._prefs["greeting_rate"] = rate
+        prefs.save(self._prefs)
+        return GLib.SOURCE_REMOVE
+
+    def _test_greeting(self) -> None:
+        import shutil as _shutil
+        import subprocess as _sp
+        # Render with a sample name so {name} can be heard.
+        template = self._prefs.get("greeting_text", "Welcome {name}")
+        try:
+            sample = "Friend"
+            for _n, _e, _m in (self.daemon.list_identities() or []):
+                if _e:
+                    sample = _n
+                    break
+        except Exception:
+            sample = "Friend"
+        try:
+            text = str(template or "Welcome {name}").replace("{name}", sample)[:160]
+        except Exception:
+            text = f"Welcome {sample}"
+        if not text.strip():
+            text = f"Welcome {sample}"
+        voice = str(self._prefs.get("greeting_voice", "") or "").strip()[:48]
+        try:
+            rate = max(-100, min(100, int(self.sp_greeting_rate.get_value())))
+        except Exception:
+            rate = 0
+        # Prefer spd-say (speech-dispatcher, calmest default), then
+        # natural-soft espeak-ng settings. Never blocks the UI.
+        def _run():
+            try:
+                if _shutil.which("spd-say"):
+                    argv = ["spd-say"]
+                    if voice:
+                        argv += ["-v", voice]
+                    if rate:
+                        argv += ["-r", str(rate)]
+                    argv += [text]
+                    _sp.Popen(argv, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+                    return "Speaking…"
+                if _shutil.which("espeak-ng"):
+                    argv = ["espeak-ng", "-s", "150", "-a", "80"]
+                    if voice:
+                        argv += ["-v", voice]
+                    argv += [text]
+                    _sp.Popen(argv, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+                    return "Speaking…"
+                return "No speech engine found (install speech-dispatcher)"
+            except Exception as e:
+                return f"Could not speak: {e}"
+        self._thread(_run, self.toast)
+
+    def _show_timeline(self) -> None:
+        def finished(items, error):
+            if error:
+                self.toast(str(error))
+                return
+            import json as _json
+            body = _json.dumps(items[-20:], indent=2) if items else "[]"
+            dlg = Adw.AlertDialog(
+                heading=f"Lock/unlock timeline ({len(items)} events)",
+                body="JSON, newest last. Sudo and command history are never "
+                     "stored here.\n\n" + body[:2000])
+            dlg.add_response("ok", "Close")
+            dlg.present(self)
+
+        try:
+            self.daemon.get_timeline_async(finished)
         except DaemonError as e:
             self.toast(str(e))
+
+    def _auto_tune(self) -> None:
+        """Universal hardware-aware tune: works RGB-only or with IR."""
+        import os as _os
+        import subprocess as _sp
+        import json as _json
+        candidates = [
+            "/usr/share/faceid-nim/app/faceid_app/auto_tune.py",
+            _os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
+                           "auto_tune.py"),
+        ]
+        script = next((c for c in candidates if _os.path.exists(c)), candidates[0])
+        try:
+            out = _sp.run(
+                ["python3", script],
+                capture_output=True, text=True, timeout=30)
+            text = (out.stdout or "").strip() or (out.stderr or "").strip()
+        except Exception as e:
+            self.toast(f"Auto-tune failed: {e}")
+            return
+        try:
+            sug = _json.loads(text[text.index("{"):text.rindex("}") + 1])
+        except Exception:
+            self.toast(text[:200] if text else "Auto-tune produced no output")
+            return
+        # Apply universal suggestion: camera_mode follows hardware,
+        # tau/vote follow measurement-or-default (never weakens silently).
+        if sug.get("camera_mode") in CAMERA_MODE_VALUES:
+            self._prefs["camera_mode"] = sug["camera_mode"]
+            prefs.save(self._prefs)
+        s = dict(self._settings_cache or {})
+        for k in ("tau", "vote_k", "vote_n", "strictness", "mode"):
+            if sug.get(k) is not None:
+                s[k] = sug[k]
+
+        def applied():
+            self.toast(f"Auto-tune: {sug.get('summary', 'applied')}")
+            self.refresh_status_only()
+
+        self._set_settings_async(s, applied)
 
     def refresh_status_only(self) -> None:
         try:
@@ -1541,6 +2579,107 @@ class Window(Adw.ApplicationWindow):
             self._set_status("ok",
                              f"{len(ids)} face{'s' if len(ids) != 1 else ''} "
                              "enrolled — ready")
+
+    def _on_overview_fp(self, row, _pspec) -> None:
+        """Mirror the enable switch across Overview, Fingerprint, Settings.
+
+        The Settings switch owns the save path; mirroring into it triggers
+        exactly one settings write, so no page can disagree with another.
+        """
+        if self._suspend_changes:
+            return
+        active = row.get_active()
+        if self.sw_fingerprint.get_active() != active:
+            self.sw_fingerprint.set_active(active)
+        elif self.fp_page_switch.get_active() != active:
+            self.fp_page_switch.set_active(active)
+        else:
+            self.on_setting_changed()
+
+    def _fingerprint_backend(self):
+        backend = getattr(self, "_fp_backend", None)
+        if backend is None:
+            try:
+                from faceid_app.fingerprint_ui import FprintBackend
+                backend = FprintBackend()
+                self._fp_backend = backend
+            except Exception as e:
+                logging.getLogger("faceid_app").warning(
+                    "fingerprint backend unavailable: %s", e)
+                return None
+        backend.refresh_state()
+        return backend
+
+    def on_add_fingerprint_identity(self, _b) -> None:
+        from faceid_app.fingerprint_ui import (
+            FINGER_LABELS, FingerprintEnrollDialog)
+        backend = self._fingerprint_backend()
+        if backend is None or not backend.has_device:
+            self.toast("No fingerprint reader detected")
+            return
+        try:
+            enrolled = backend.list_enrolled_fingers()
+        except Exception:
+            enrolled = []
+        available = [f for f in FINGER_LABELS if f not in enrolled]
+        if not available:
+            self.toast("Every supported finger is already enrolled")
+            return
+        try:
+            dlg = FingerprintEnrollDialog(
+                self, backend, available[0], on_done=self.refresh)
+            dlg.present()
+        except Exception as e:
+            self.toast(f"Cannot open fingerprint enrollment: {e}")
+
+    def on_test_fingerprint_identity(self, _b) -> None:
+        backend = self._fingerprint_backend()
+        try:
+            enrolled = backend.list_enrolled_fingers() if backend else []
+        except Exception:
+            enrolled = []
+        if not enrolled:
+            self.toast("No fingerprint identity enrolled — add one first")
+            return
+
+        def done(_obj, status, _flag):
+            if status == "verify-match":
+                self.toast("Fingerprint identity: match")
+            elif status == "verify-no-match":
+                self.toast("Fingerprint identity: no match — try again")
+            elif status:
+                self.toast(f"Fingerprint identity: {status}")
+
+        try:
+            sid = backend.connect("verify-status", done)
+            backend.start_verify(enrolled[0])
+        except Exception as e:
+            self.toast(f"Cannot test fingerprint: {e}")
+            return
+
+        def cleanup():
+            try:
+                backend.disconnect(sid)
+            except Exception:
+                pass
+            try:
+                backend.stop_verify()
+            except Exception:
+                pass
+            return False
+
+        GLib.timeout_add(6000, cleanup)
+
+    def on_test_fingerprint_sensor(self, _b) -> None:
+        backend = self._fingerprint_backend()
+        if backend is None or not backend.has_device:
+            self.toast("Fingerprint sensor: no reader detected")
+            return
+        try:
+            prints = len(backend.list_enrolled_fingers())
+        except Exception:
+            prints = 0
+        self.toast(f"Fingerprint sensor detected — {prints} print(s) enrolled")
 
     def on_enroll(self, _b) -> None:
         """Ask for a name (the unlock id), then open the wizard.
@@ -1579,11 +2718,16 @@ class Window(Adw.ApplicationWindow):
                 used = ""
                 plan = self._plan
                 if plan:
-                    used = (f"IR camera · {plan.get('ir_camera')}"
-                            if plan.get("mode") == "ir" and plan.get("ir_camera")
-                            else f"RGB camera · {plan.get('camera')}"
-                            if plan.get("mode") == "rgb" and plan.get("camera")
-                            else "no usable camera yet")
+                    if (plan.get("mode") == "hybrid"
+                            and plan.get("camera") and plan.get("ir_camera")):
+                        used = (f"Hybrid (RGB+IR) · {plan.get('camera')} + "
+                                f"{plan.get('ir_camera')}")
+                    elif (plan.get("mode") == "ir" and plan.get("ir_camera")):
+                        used = f"IR camera · {plan.get('ir_camera')}"
+                    elif (plan.get("mode") == "rgb" and plan.get("camera")):
+                        used = f"RGB camera · {plan.get('camera')}"
+                    else:
+                        used = "no usable camera yet"
                 win = OnboardingWindow(self, self.daemon, identity=name,
                                        on_done=self.refresh,
                                        camera_summary=used)
@@ -1623,7 +2767,7 @@ class Window(Adw.ApplicationWindow):
         else:
             summary = camera_discovery.summary(
                 (self._plan or {}).get("rgb_info")
-                if (self._plan or {}).get("mode") == "rgb"
+                if (self._plan or {}).get("mode") in ("rgb", "hybrid")
                 else (self._plan or {}).get("ir_info")
                 or (self._plan or {}).get("rgb_info"))
         try:
@@ -1634,16 +2778,27 @@ class Window(Adw.ApplicationWindow):
         win.present()
 
     def _toggle(self, name: str, enabled: bool) -> None:
+        def finished(error):
+            if error:
+                self.toast(str(error))
+                self.refresh()
+
         try:
-            self.daemon.set_identity_enabled(name, enabled)
+            self.daemon.set_identity_enabled_async(name, enabled, finished)
         except DaemonError as e:
             self.toast(str(e))
+            self.refresh()
 
     def _delete(self, name: str) -> None:
-        try:
-            self.daemon.delete_identity(name)
+        def finished(error):
+            if error:
+                self.toast(str(error))
+                return
             self.toast(f"Deleted {name}")
             self.refresh()
+
+        try:
+            self.daemon.delete_identity_async(name, finished)
         except DaemonError as e:
             self.toast(str(e))
 
@@ -1659,10 +2814,15 @@ class Window(Adw.ApplicationWindow):
         dlg.present(self)
 
     def _wipe(self) -> None:
-        try:
-            self.daemon.delete_all_data()
+        def finished(error):
+            if error:
+                self.toast(str(error))
+                return
             self.toast("All face data removed")
             self.refresh()
+
+        try:
+            self.daemon.delete_all_data_async(finished)
         except DaemonError as e:
             self.toast(str(e))
 
